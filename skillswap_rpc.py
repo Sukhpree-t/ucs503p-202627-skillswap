@@ -17,11 +17,25 @@ import redis
 logger = logging.getLogger("skillswap_rpc")
 
 # Configuration
+# Load .env if present
+_env_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+if os.path.exists(_env_file):
+    try:
+        with open(_env_file, "r", encoding="utf-8") as _f:
+            for _line in _f:
+                _line = _line.strip()
+                if _line and not _line.startswith("#") and "=" in _line:
+                    _k, _v = _line.split("=", 1)
+                    os.environ.setdefault(_k.strip(), _v.strip())
+    except Exception:
+        pass
+
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "https://fuaxsnqlwbcdkzgmredt.supabase.co")
 SUPABASE_KEY = os.environ.get(
     "SUPABASE_ANON_KEY",
     "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImZ1YXhzbnFsd2JjZGt6Z21yZWR0Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTUyNDg5MTUsImV4cCI6MjExMDgyNDkxNX0.NkaPQGZOCA_QMNs2seqw1yTUsmfxLEbephC631EXCvY"
 )
+SUPABASE_SERVICE_KEY = os.environ.get("SUPABASE_SERVICE_KEY", SUPABASE_KEY)
 REDIS_HOST = os.environ.get("REDIS_HOST", "127.0.0.1")
 REDIS_PORT = int(os.environ.get("REDIS_PORT", "6379"))
 
@@ -100,15 +114,17 @@ class SlotDistributedLock:
         self.release()
 
 
-def call_postgres_rpc(function_name: str, payload: Dict[str, Any]) -> Any:
+def call_postgres_rpc(function_name: str, payload: Dict[str, Any], token: Optional[str] = None) -> Any:
     """
     Calls a PostgreSQL RPC function via Supabase PostgREST endpoint.
     Translates PostgreSQL errors into typed Python exceptions.
+    Defaults to SUPABASE_SERVICE_KEY so server backend can execute restricted RPCs.
     """
     url = f"{SUPABASE_URL}/rest/v1/rpc/{function_name}"
+    auth_key = token if token is not None else SUPABASE_SERVICE_KEY
     headers = {
-        "apikey": SUPABASE_KEY,
-        "Authorization": f"Bearer {SUPABASE_KEY}",
+        "apikey": auth_key,
+        "Authorization": f"Bearer {auth_key}",
         "Content-Type": "application/json",
         "Prefer": "return=representation"
     }

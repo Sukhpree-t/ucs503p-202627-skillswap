@@ -24,6 +24,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from skillswap_rpc import (
     SUPABASE_URL,
     SUPABASE_KEY,
+    SUPABASE_SERVICE_KEY,
     book_slot_pure_pg,
     post_transfer_rpc,
     audit_ledger_rpc,
@@ -34,8 +35,8 @@ from skillswap_rpc import (
 )
 
 HEADERS = {
-    "apikey": SUPABASE_KEY,
-    "Authorization": f"Bearer {SUPABASE_KEY}",
+    "apikey": SUPABASE_SERVICE_KEY,
+    "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}",
     "Content-Type": "application/json",
     "Prefer": "return=representation",
 }
@@ -350,3 +351,93 @@ def test_real_pg_simultaneous_join_session_idempotent():
         assert len(events) == 2, f"Expected 2 joined session_events rows, got {len(events)}"
     finally:
         _cleanup_fixture(fix)
+
+
+# ---------------------------------------------------------------------------
+# Test 5: Authenticated users CANNOT execute restricted financial/session RPCs
+# ---------------------------------------------------------------------------
+
+def test_real_pg_authenticated_user_cannot_call_restricted_rpcs():
+    """
+    Security verification (Release 1 gate):
+    Ensures that authenticated clients cannot directly execute:
+    - join_session
+    - refund_booking
+    - post_transfer
+    They must be rejected with HTTP 401 or 403 (PostgreSQL code 42501: permission denied).
+    Only service_role is granted EXECUTE on these procedures.
+    """
+    # 1. Provision a real authenticated user token via Supabase Auth Admin
+    test_email = f"authtest_{uuid.uuid4().hex[:8]}@thapar.edu"
+    test_pw = "SkillSwap123!Secure"
+
+    admin_url = f"{SUPABASE_URL}/auth/v1/admin/users"
+    req = urllib.request.Request(
+        admin_url,
+        data=json.dumps({"email": test_email, "password": test_pw, "email_confirm": True}).encode("utf-8"),
+        headers={
+            "apikey": SUPABASE_SERVICE_KEY,
+            "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}",
+            "Content-Type": "application/json",
+        },
+        method="POST"
+    )
+    with urllib.request.urlopen(req, timeout=15) as r:
+        user_info = json.loads(r.read().decode("utf-8"))
+        user_id = user_info["id"]
+
+    try:
+        # Sign in to get authenticated user JWT
+        token_url = f"{SUPABASE_URL}/auth/v1/token?grant_type=password"
+        req = urllib.request.Request(
+            token_url,
+            data=json.dumps({"email": test_email, "password": test_pw}).encode("utf-8"),
+            headers={"apikey": SUPABASE_KEY, "Content-Type": "application/json"},
+            method="POST"
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            token_data = json.loads(resp.read().decode("utf-8"))
+            user_jwt = token_data["access_token"]
+
+        dummy_uuid = "00000000-0000-0000-0000-000000000000"
+        restricted_calls = [
+            ("join_session", {"p_booking_id": dummy_uuid}),
+            ("refund_booking", {"p_booking_id": dummy_uuid, "p_strike_mentor": False}),
+            ("post_transfer", {"p_from": dummy_uuid, "p_to": dummy_uuid, "p_amount": 1, "p_type": "test"}),
+        ]
+
+        for fn_name, payload in restricted_calls:
+            rpc_url = f"{SUPABASE_URL}/rest/v1/rpc/{fn_name}"
+            req = urllib.request.Request(
+                rpc_url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={
+                    "apikey": SUPABASE_KEY,
+                    "Authorization": f"Bearer {user_jwt}",
+                    "Content-Type": "application/json",
+                },
+                method="POST"
+            )
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                urllib.request.urlopen(req, timeout=15)
+
+            # PostgREST returns HTTP 401 or 403 when function EXECUTE privilege is denied
+            assert exc_info.value.code in (401, 403), f"{fn_name} returned unexpected HTTP {exc_info.value.code}"
+            err_body = exc_info.value.read().decode("utf-8")
+            assert "permission denied" in err_body or "42501" in err_body, (
+                f"{fn_name} expected permission denied error, got: {err_body}"
+            )
+
+    finally:
+        # Cleanup test auth user
+        try:
+            del_req = urllib.request.Request(
+                f"{admin_url}/{user_id}",
+                headers={"apikey": SUPABASE_SERVICE_KEY, "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}"},
+                method="DELETE"
+            )
+            with urllib.request.urlopen(del_req, timeout=15):
+                pass
+        except Exception:
+            pass
+

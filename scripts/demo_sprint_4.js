@@ -37,6 +37,8 @@ const DAILY_API_KEY = dailyKeyMatch ? dailyKeyMatch[1].trim() : '';
 
 const SUPABASE_URL = "https://fuaxsnqlwbcdkzgmredt.supabase.co";
 const SUPABASE_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImZ1YXhzbnFsd2JjZGt6Z21yZWR0Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTUyNDg5MTUsImV4cCI6MjExMDgyNDkxNX0.NkaPQGZOCA_QMNs2seqw1yTUsmfxLEbephC631EXCvY";
+const serviceKeyMatch = envContent.match(/SUPABASE_SERVICE_KEY=([^\s]+)/);
+const SUPABASE_SERVICE_KEY = serviceKeyMatch ? serviceKeyMatch[1].trim() : SUPABASE_KEY;
 const API_BASE = "http://127.0.0.1:8001";
 const FRONTEND_BASE = "http://localhost:3000";
 
@@ -120,8 +122,8 @@ async function runRelease1Demo() {
       role: 'peer',
       status: 'active'
     }, {
-      apikey: SUPABASE_KEY,
-      Authorization: `Bearer ${SUPABASE_KEY}`
+      apikey: SUPABASE_SERVICE_KEY,
+      Authorization: `Bearer ${SUPABASE_SERVICE_KEY}`
     });
 
     await apiRequest(`${SUPABASE_URL}/rest/v1/accounts`, 'POST', {
@@ -129,16 +131,16 @@ async function runRelease1Demo() {
       owner_id: mentorId,
       balance: 0
     }, {
-      apikey: SUPABASE_KEY,
-      Authorization: `Bearer ${SUPABASE_KEY}`
+      apikey: SUPABASE_SERVICE_KEY,
+      Authorization: `Bearer ${SUPABASE_SERVICE_KEY}`
     });
     const initialMentorBalance = 0;
     console.log(`  Created mentor: Dr. Vikram Seth (${mentorId}) - balance: 0`);
 
     // Fetch a funded learner account
     const fundedAccounts = await apiRequest(`${SUPABASE_URL}/rest/v1/accounts?kind=eq.user&balance=gte.2&limit=1`, 'GET', null, {
-      apikey: SUPABASE_KEY,
-      Authorization: `Bearer ${SUPABASE_KEY}`
+      apikey: SUPABASE_SERVICE_KEY,
+      Authorization: `Bearer ${SUPABASE_SERVICE_KEY}`
     });
     const learnerId = fundedAccounts[0].owner_id;
     console.log(`  Using funded learner: ${learnerId} (balance: ${fundedAccounts[0].balance})`);
@@ -156,8 +158,8 @@ async function runRelease1Demo() {
       rate_credits: rateCredits,
       status: 'open'
     }, {
-      apikey: SUPABASE_KEY,
-      Authorization: `Bearer ${SUPABASE_KEY}`,
+      apikey: SUPABASE_SERVICE_KEY,
+      Authorization: `Bearer ${SUPABASE_SERVICE_KEY}`,
       Prefer: 'return=representation'
     });
     const slotId = createdSlots[0].id;
@@ -180,14 +182,14 @@ async function runRelease1Demo() {
       p_learner_id: learnerId,
       p_objectives: 'Release 1 Demo: Real-time Data Structures Mentoring'
     }, {
-      apikey: SUPABASE_KEY,
-      Authorization: `Bearer ${SUPABASE_KEY}`
+      apikey: SUPABASE_SERVICE_KEY,
+      Authorization: `Bearer ${SUPABASE_SERVICE_KEY}`
     });
 
     // Fetch booking details
     const bookingRows = await apiRequest(`${SUPABASE_URL}/rest/v1/bookings?slot_id=eq.${slotId}`, 'GET', null, {
-      apikey: SUPABASE_KEY,
-      Authorization: `Bearer ${SUPABASE_KEY}`
+      apikey: SUPABASE_SERVICE_KEY,
+      Authorization: `Bearer ${SUPABASE_SERVICE_KEY}`
     });
     const booking = bookingRows[0];
     const bookingId = booking.id;
@@ -203,8 +205,8 @@ async function runRelease1Demo() {
     await apiRequest(`${SUPABASE_URL}/rest/v1/bookings?id=eq.${bookingId}`, 'PATCH', {
       scheduled_start: pastStart
     }, {
-      apikey: SUPABASE_KEY,
-      Authorization: `Bearer ${SUPABASE_KEY}`
+      apikey: SUPABASE_SERVICE_KEY,
+      Authorization: `Bearer ${SUPABASE_SERVICE_KEY}`
     });
 
     // -----------------------------------------------------------------------
@@ -239,16 +241,12 @@ async function runRelease1Demo() {
     // Step 5: Learner signs off -> Waiting banner appears
     // -----------------------------------------------------------------------
     console.log('\n[6/7] Participant 1 signs off -> Waiting banner...');
-    await apiRequest(`${API_BASE}/bookings/${bookingId}/sign-off`, 'POST', {}, {
-      Authorization: `Bearer ${SUPABASE_KEY}`
-    }).catch(async () => {
-      return await apiRequest(`${SUPABASE_URL}/rest/v1/rpc/sign_off_booking`, 'POST', {
-        p_booking_id: bookingId,
-        p_user_id: booking.learner_id
-      }, {
-        apikey: SUPABASE_KEY,
-        Authorization: `Bearer ${SUPABASE_KEY}`
-      });
+    await apiRequest(`${SUPABASE_URL}/rest/v1/rpc/sign_off_booking`, 'POST', {
+      p_booking_id: bookingId,
+      p_user_id: booking.learner_id
+    }, {
+      apikey: SUPABASE_SERVICE_KEY,
+      Authorization: `Bearer ${SUPABASE_SERVICE_KEY}`
     });
 
     // Reload /sessions/[id] to reflect waiting banner
@@ -264,8 +262,8 @@ async function runRelease1Demo() {
       p_booking_id: bookingId,
       p_user_id: booking.mentor_id
     }, {
-      apikey: SUPABASE_KEY,
-      Authorization: `Bearer ${SUPABASE_KEY}`
+      apikey: SUPABASE_SERVICE_KEY,
+      Authorization: `Bearer ${SUPABASE_SERVICE_KEY}`
     });
 
     // Reload page to show completed settlement state
@@ -275,16 +273,16 @@ async function runRelease1Demo() {
 
     // Verify mentor balance rise
     const updatedMentorAccounts = await apiRequest(`${SUPABASE_URL}/rest/v1/accounts?owner_id=eq.${mentorId}`, 'GET', null, {
-      apikey: SUPABASE_KEY,
-      Authorization: `Bearer ${SUPABASE_KEY}`
+      apikey: SUPABASE_SERVICE_KEY,
+      Authorization: `Bearer ${SUPABASE_SERVICE_KEY}`
     });
     const finalMentorBalance = updatedMentorAccounts[0].balance;
     console.log(`\n  ✅ Settlement verified: Mentor balance increased from ${initialMentorBalance} to ${finalMentorBalance} (+${booking.cost_credits} credits)`);
 
     // Verify ledger audit
     const auditRes = await apiRequest(`${SUPABASE_URL}/rest/v1/rpc/audit_ledger`, 'POST', { p_auto: true }, {
-      apikey: SUPABASE_KEY,
-      Authorization: `Bearer ${SUPABASE_KEY}`
+      apikey: SUPABASE_SERVICE_KEY,
+      Authorization: `Bearer ${SUPABASE_SERVICE_KEY}`
     });
     console.log(`  ✅ Ledger audit checked: unbalanced_tx = ${JSON.stringify(auditRes.details ? auditRes.details.unbalanced_tx : [])}`);
 

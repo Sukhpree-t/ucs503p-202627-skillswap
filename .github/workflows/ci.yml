@@ -49,7 +49,7 @@ jobs:
           REDIS_PORT: "6379"
 
   frontend-checks:
-    name: Frontend – TypeScript + ESLint
+    name: Frontend – TypeScript + ESLint + Tests + Build
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -68,3 +68,59 @@ jobs:
         run: npx tsc --noEmit
       - name: ESLint check
         run: npm run lint
+      - name: Frontend unit tests
+        run: npm test
+      - name: Production build
+        run: npm run build
+
+  postgres-real-tests:
+    name: PostgreSQL Real Integration – pgvector + schema
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgrespassword
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install fastapi uvicorn pyjwt pytest pytest-cov httpx redis sentence-transformers pytest-asyncio psycopg2-binary
+      - name: Apply PostgreSQL schema & migrations
+        run: |
+          export PGPASSWORD=postgrespassword
+          psql -h localhost -U postgres -d postgres -f skillswap_schema.sql
+        env:
+          PGPASSWORD: postgrespassword
+      - name: Verify PostgreSQL schema applied cleanly
+        run: |
+          export PGPASSWORD=postgrespassword
+          psql -h localhost -U postgres -d postgres -c "SELECT proname, prosecdef FROM pg_proc JOIN pg_namespace n ON n.oid=pg_proc.pronamespace WHERE n.nspname='public';"
+        env:
+          PGPASSWORD: postgrespassword

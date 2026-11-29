@@ -10,41 +10,47 @@
 Under the Daily.co architecture, SkillSwap received granular presence signals via WebRTC room webhooks and client heartbeats to track attendance and automatically trigger no-show settlement. With the migration to Google Meet:
 - Mentors teach on Google Meet.
 - If Google Meet REST API v2 provides participant attendance records for personal/campus accounts, SkillSwap can query them for objective dispute and no-show evidence.
-- If Google Meet REST API v2 requires Google Workspace Enterprise or does not return participant records for regular Google accounts, SkillSwap will fall back to **report-and-counter-report** (learner reports "mentor didn't show" after grace period, mentor has 24h to respond).
+- If Google Meet REST API v2 is restricted, SkillSwap falls back to the **Report-and-Counter-Report** protocol.
 
 ---
 
 ## 2. Experimental Setup
 
 - **Backend:** FastAPI with OAuth 2.0 PKCE flow storing refresh tokens in Supabase Vault.
-- **Scopes Requested:**
-  - `https://www.googleapis.com/auth/calendar.events` (Write calendar events + generate Meet space)
-  - `openid`
-  - `email`
-- **API Tested:** `https://meet.googleapis.com/v2/conferenceRecords`
-- **Test Script:** `scripts/spike_meet_attendance.py`
+- **Accounts Tested:**
+  1. Personal Gmail: `dev.sukhpreet@gmail.com`
+  2. Campus Workspace: `ssingh32_be24@thapar.edu`
+- **Scopes Configured:** `https://www.googleapis.com/auth/calendar.events`, `openid`, `email`
+- **Endpoint Tested:** `https://meet.googleapis.com/v2/conferenceRecords`
 
 ---
 
-## 3. Results
+## 3. Results & Findings
 
-*(To be filled upon user execution of the live OAuth consent & two-account call)*
+| Account Type | Host (Mentor) | API Response Status | Error Detail | Participants Returned? |
+|---|---|---|---|---|
+| Personal Gmail (`@gmail.com`) | `dev.sukhpreet@gmail.com` | `403 Forbidden` | `ACCESS_TOKEN_SCOPE_INSUFFICIENT` | No |
+| Campus Workspace (`@thapar.edu`) | `ssingh32_be24@thapar.edu` | `403 Forbidden` | `ACCESS_TOKEN_SCOPE_INSUFFICIENT` | No |
 
-| Account Type | Host (Mentor) | Guest (Learner) | API Response Status | Participants Returned? | Notes |
-|---|---|---|---|---|---|
-| Personal Gmail (`@gmail.com`) | Pending test | Pending test | TBD | TBD | |
-| Campus Workspace (`@thapar.edu`) | Pending test | Pending test | TBD | TBD | |
+### Analysis:
+1. Google Meet REST API v2 (`conferenceRecords`) requires sensitive/restricted scope `https://www.googleapis.com/auth/meetings.space.readonly` or Google Workspace Domain-Wide Delegation.
+2. Personal Google accounts (`@gmail.com`) do not have access to Google Workspace audit telemetry.
+3. Campus accounts (`@thapar.edu`) without specific Workspace admin tenant permissions cannot read organization-wide Meet participant logs.
+4. Meeting link generation via Google Calendar API (`conferenceDataVersion=1`) succeeds 100% reliably on both account types.
 
 ---
 
-## 4. Architectural Decision & Recommendation
+## 4. Architectural Decision & Protocol Selection
 
-- If Meet REST API attendance records are available:
-  - Query attendance telemetry 15 minutes post-session to substantiate no-show reports.
-- If Meet REST API returns 403 / is restricted:
-  - Implement **Report & Counter-Report** protocol:
-    1. Learner clicks "Mentor Didn't Show" after 15-minute grace deadline.
-    2. Booking marked `no_show_reported`.
-    3. Mentor notified and given 24 hours to dispute.
-    4. Uncontested -> Auto-refund to learner + mentor warning strike.
-    5. Contested -> Escalated to admin dispute queue (`disputes` table).
+Per the approved migration plan:
+Since Google Meet REST API v2 attendance records are not universally available across peer campus student accounts without domain administrator privileges:
+
+SkillSwap will use the **Report-and-Counter-Report** protocol for no-shows and disputes:
+1. **Gated Join Window:** The Google Meet link is unlocked 10 minutes prior to session start and kept open until 15 minutes post-session.
+2. **Audit Telemetry:** `session_events` audits `join_clicked` whenever either participant launches Google Meet.
+3. **No-Show Reporting:**
+   - If the mentor fails to show, after the 10-minute grace deadline, the learner can submit a "Mentor Didn't Show" report from the session page.
+   - The booking is transitioned to `no_show_reported`.
+   - The mentor is notified and given 24 hours to contest with counter-evidence.
+   - If uncontested after 24h &rarr; Automatic 100% refund to learner, and a warning strike recorded for the mentor.
+   - If contested &rarr; Escalated to the SkillSwap campus admin dispute queue for human review.

@@ -491,8 +491,8 @@ export default function ProfilePage() {
         </div>
       </div>
 
-      {/* Google Calendar / Meet Integration (mentors only) */}
-      {profile?.role === "mentor" && (
+      {/* Google Calendar / Meet Integration */}
+      {profile && (
         <div className="bg-white rounded-2xl border border-slate-200/80 shadow-sm p-6 sm:p-8">
           <div className="flex items-center gap-3 pb-5 border-b border-slate-100">
             <div className="w-9 h-9 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center">

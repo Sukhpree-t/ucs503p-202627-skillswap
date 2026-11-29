@@ -609,7 +609,8 @@ async def book(
     user: Caller = Depends(current_user),
     x_disable_redis_lock: Optional[str] = Header(default=None),
 ):
-    use_lock = x_disable_redis_lock != "true"
+    use_lock = x_disable_redis_lock != "true" and redis is not None
+    lock_key = lock_val = None
     if use_lock:
         lock_key, lock_val = f"lock:slot:{body.slot_id}", str(uuid.uuid4())
         if not await redis.set(lock_key, lock_val, nx=True, ex=LOCK_TTL_SECONDS):
@@ -638,7 +639,7 @@ async def book(
             raise HTTPException(402, "Insufficient credit balance to book this session.")
         raise HTTPException(500, f"Booking failed: {err_msg}")
     finally:
-        if use_lock:
+        if use_lock and redis and lock_key:
             await redis.eval(RELEASE_LUA, 1, lock_key, lock_val)
 
 

@@ -18,10 +18,8 @@ import {
   Flag,
   Star,
   CheckCircle2,
-  MessageSquare,
   Link2,
   Plus,
-  Globe,
 } from "lucide-react";
 import Link from "next/link";
 import ToolsLauncher from "@/components/ToolsLauncher";
@@ -242,7 +240,6 @@ export default function SessionRoomPage() {
   const isMentor = session.is_mentor;
   const isSettled = session.status === "settled" || settleStatus?.status === "settled";
   const userSignedOff = isMentor ? session.mentor_signed_off : session.learner_signed_off;
-  const counterpartSignedOff = isMentor ? session.learner_signed_off : session.mentor_signed_off;
   const counterpartRole = isMentor ? "Learner" : "Mentor";
   const counterpartName = isMentor ? session.learner?.full_name : session.mentor?.full_name;
 

@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
-import { COLLAB_TOOLS, CollabCategory, CollabTool } from "@/lib/collabTools";
+import { COLLAB_TOOLS, CollabCategory } from "@/lib/collabTools";
 import { ExternalLink, Sparkles, UserCheck, ShieldCheck } from "lucide-react";
 import {
   SiGooglecolab,

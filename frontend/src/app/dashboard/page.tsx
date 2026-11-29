@@ -18,7 +18,6 @@ import {
   Clock,
   User,
   CheckCircle2,
-  ExternalLink,
   Laptop,
 } from "lucide-react";
 import ToolsLauncher from "@/components/ToolsLauncher";

@@ -16,7 +16,6 @@ import {
   Wallet,
   ChevronDown,
   Star,
-  Award,
   Laptop,
 } from "lucide-react";
 import {

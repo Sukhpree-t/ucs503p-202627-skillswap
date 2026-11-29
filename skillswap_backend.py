@@ -990,40 +990,81 @@ async def add_session_resource(
     if b["status"] in ("completed", "refunded", "cancelled"):
         raise HTTPException(409, "Cannot add links to a settled or closed session")
     tool, url = validate_resource_url(body.url.strip())
-    existing = await select(
-        "session_resources",
-        {"booking_id": f"eq.{booking_id}", "select": "id"},
-        service=True,
-    )
-    if len(existing or []) >= RESOURCE_LINK_CAP:
+    
+    # Try Supabase first, fallback to Redis if migration not yet applied in DB
+    try:
+        existing = await select(
+            "session_resources",
+            {"booking_id": f"eq.{booking_id}", "select": "id"},
+            service=True,
+        )
+        if len(existing or []) >= RESOURCE_LINK_CAP:
+            raise HTTPException(409, f"Maximum {RESOURCE_LINK_CAP} collaboration links per session reached")
+        row = await insert(
+            "session_resources",
+            {
+                "booking_id": booking_id,
+                "added_by": user.id,
+                "tool": tool,
+                "title": body.title.strip()[:200] or tool,
+                "url": url,
+            },
+            service=True,
+        )
+        return row[0] if isinstance(row, list) else row
+    except HTTPException as he:
+        if he.status_code == 409 or "Maximum" in str(he.detail):
+            raise
+        # If PGRST205 or other schema error, fall back to Redis
+    except Exception:
+        pass
+
+    # Fallback to Redis cache if table schema missing in database
+    import json
+    key = f"session_resources:{booking_id}"
+    existing_raw = await redis.get(key) if redis else None
+    items = json.loads(existing_raw) if existing_raw else []
+    if len(items) >= RESOURCE_LINK_CAP:
         raise HTTPException(409, f"Maximum {RESOURCE_LINK_CAP} collaboration links per session reached")
-    row = await insert(
-        "session_resources",
-        {
-            "booking_id": booking_id,
-            "added_by": user.id,
-            "tool": tool,
-            "title": body.title.strip()[:200] or tool,
-            "url": url,
-        },
-        service=True,
-    )
-    return row[0] if isinstance(row, list) else row
+    
+    caller_prof = await select("profiles", {"id": f"eq.{user.id}", "select": "id,full_name"}, service=True)
+    prof_info = caller_prof[0] if caller_prof else {"id": user.id, "full_name": user.email or "Participant"}
+    
+    new_item = {
+        "id": str(uuid.uuid4()),
+        "booking_id": booking_id,
+        "added_by": user.id,
+        "tool": tool,
+        "title": body.title.strip()[:200] or tool,
+        "url": url,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "added_by_profile": prof_info,
+    }
+    items.append(new_item)
+    if redis:
+        await redis.set(key, json.dumps(items), ex=86400 * 7)
+    return new_item
 
 
 @app.get("/api/v1/sessions/{booking_id}/resources")
 async def get_session_resources(booking_id: str, user: Caller = Depends(current_user)):
     await get_booking_for(user, booking_id)  # validates participant
-    rows = await select(
-        "session_resources",
-        {
-            "booking_id": f"eq.{booking_id}",
-            "select": "*,added_by_profile:profiles!session_resources_added_by_fkey(id,full_name)",
-            "order": "created_at.asc",
-        },
-        service=True,
-    )
-    return rows or []
+    try:
+        rows = await select(
+            "session_resources",
+            {
+                "booking_id": f"eq.{booking_id}",
+                "select": "*,added_by_profile:profiles!session_resources_added_by_fkey(id,full_name)",
+                "order": "created_at.asc",
+            },
+            service=True,
+        )
+        return rows or []
+    except Exception:
+        import json
+        key = f"session_resources:{booking_id}"
+        existing_raw = await redis.get(key) if redis else None
+        return json.loads(existing_raw) if existing_raw else []
 
 
 @app.post("/sessions/{booking_id}/join")

@@ -19,7 +19,9 @@ import {
   User,
   CheckCircle2,
   ExternalLink,
+  Laptop,
 } from "lucide-react";
+import ToolsLauncher from "@/components/ToolsLauncher";
 import { fetchProfile, UserProfile, fetchUserSessions, UserSessionItem } from "@/lib/api";
 
 export default function DashboardPage() {
@@ -526,6 +528,27 @@ export default function DashboardPage() {
             })}
           </div>
         )}
+      </section>
+
+      {/* US-25: Collaboration Tools Launcher */}
+      <section id="collab-tools" className="space-y-4 pt-6 border-t border-slate-200/80 scroll-mt-24">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div>
+            <div className="flex items-center gap-2">
+              <div className="p-1.5 rounded-lg bg-indigo-50 text-indigo-600">
+                <Laptop className="w-5 h-5" />
+              </div>
+              <h2 className="text-xl font-bold text-slate-900 tracking-tight">Collaboration Tools</h2>
+            </div>
+            <p className="text-xs text-slate-500 mt-1">
+              Launch shared notebooks, code sandboxes, whiteboards, diagrams, and docs for your peer mentoring sessions.
+            </p>
+          </div>
+        </div>
+
+        <div className="bg-slate-950 p-5 rounded-3xl border border-slate-800 shadow-xl">
+          <ToolsLauncher variant="grid" />
+        </div>
       </section>
     </div>
   );

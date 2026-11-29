@@ -24,6 +24,7 @@ import {
   Globe,
 } from "lucide-react";
 import Link from "next/link";
+import ToolsLauncher from "@/components/ToolsLauncher";
 import {
   fetchSessionDetails,
   SessionDetailsResponse,
@@ -471,29 +472,10 @@ export default function SessionRoomPage() {
             <h3 className="text-lg font-bold text-white">Shared Workspace</h3>
           </div>
 
-          {/* Quick-start buttons */}
-          <div>
-            <p className="text-xs text-slate-400 mb-3">Start a new document and share the link below:</p>
-            <div className="flex flex-wrap gap-2">
-              {[
-                { label: "Google Colab", href: "https://colab.new" },
-                { label: "Google Docs", href: "https://docs.new" },
-                { label: "Excalidraw", href: "https://excalidraw.com" },
-                { label: "FigJam", href: "https://www.figma.com/figjam/" },
-                { label: "Canva", href: "https://www.canva.com/design/new" },
-              ].map(({ label, href }) => (
-                <a
-                  key={label}
-                  href={href}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 text-xs font-medium px-3 py-1.5 rounded-lg bg-indigo-500/10 text-indigo-300 border border-indigo-500/30 hover:bg-indigo-500/20 transition-colors"
-                >
-                  <Globe className="w-3.5 h-3.5" />
-                  {label}
-                </a>
-              ))}
-            </div>
+          {/* US-25: Reusable Collaboration Tools Launcher (Compact) */}
+          <div className="space-y-2">
+            <p className="text-xs text-slate-400">Launch a workspace or document, then paste its link below:</p>
+            <ToolsLauncher variant="compact" />
           </div>
 
           {/* Paste-a-link form */}

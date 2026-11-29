@@ -17,6 +17,7 @@ import {
   ChevronDown,
   Star,
   Award,
+  Laptop,
 } from "lucide-react";
 import {
   clearAuthSession,
@@ -326,6 +327,23 @@ export default function Navbar() {
                         <div>
                           <span>Ledger Vault</span>
                           <p className="text-[10px] text-slate-400 font-normal">Credits & transactions</p>
+                        </div>
+                      </Link>
+
+                      <Link
+                        href="/dashboard#collab-tools"
+                        onClick={() => {
+                          setShowUserMenu(false);
+                          if (pathname === "/dashboard") {
+                            document.getElementById("collab-tools")?.scrollIntoView({ behavior: "smooth" });
+                          }
+                        }}
+                        className="flex items-center gap-3 px-3 py-2 rounded-xl text-xs font-semibold text-slate-700 hover:bg-slate-100 hover:text-slate-900 transition-colors"
+                      >
+                        <Laptop className="w-4 h-4 text-cyan-600 shrink-0" />
+                        <div>
+                          <span>Collaboration Tools</span>
+                          <p className="text-[10px] text-slate-400 font-normal">Notebooks, code, whiteboard & docs</p>
                         </div>
                       </Link>
                     </div>

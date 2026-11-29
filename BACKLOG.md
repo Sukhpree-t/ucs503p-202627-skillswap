@@ -45,3 +45,4 @@ A credit-based peer skill exchange platform built with Next.js 14 App Router, Fa
 | **US-21** | Disputes & Admin | Audit the credit ledger | Med | 3 | Sprint 6 | todo |
 | **US-22** | Reputation | Earn reputation badges | Low | 3 | Sprint 7 | todo |
 | **US-24** | Live Session | Share collaboration links in a session | Med | 3 | Sprint 4 | **done** |
+| **US-25** | Live Session | Collaboration tools launcher | Low | 2 | Sprint 4 | **done** |

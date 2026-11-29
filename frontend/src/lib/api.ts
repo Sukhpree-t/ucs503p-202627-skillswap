@@ -3,7 +3,10 @@
  * Talks to Python FastAPI backend at http://localhost:8000
  */
 
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8001";
+export const API_BASE =
+  typeof window !== "undefined" && window.location.protocol === "https:" && (!process.env.NEXT_PUBLIC_API_URL || process.env.NEXT_PUBLIC_API_URL.startsWith("http://"))
+    ? "/backend-api"
+    : (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8001");
 
 export interface UserProfile {
   id: string;

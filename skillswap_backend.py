@@ -166,7 +166,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="SkillSwap API", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origin_regex=r".*",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -1347,21 +1347,24 @@ async def sweep_no_shows():
     }, service=True)
     for b in overdue:
         # one sweeper at a time per booking
-        if not await redis.set(f"sweep:{b['id']}", "1", nx=True, ex=60):
+        if not await redis.set(f"sweep:{b['id']}", "1", nx=True, ex=300):
             continue
-        joined = {e["user_id"] for e in await select("session_events", {
-            "booking_id": f"eq.{b['id']}", "event_type": "eq.joined", "select": "user_id"}, service=True)}
-        mentor_in, learner_in = b["mentor_id"] in joined, b["learner_id"] in joined
-        if not mentor_in:
-            # mentor absent (alone or with learner absent too): refund learner, strike only if the learner showed up
-            await rpc("refund_booking", {"p_booking_id": b["id"], "p_strike_mentor": learner_in}, service=True)
-        elif not learner_in:
-            # learner absent: flag both sides; mentor can raise a dispute / admin decides (SRS: "flags an absent learner")
-            for uid, text in ((b["learner_id"], "You missed your session."),
-                              (b["mentor_id"], "The learner did not join. You can raise a dispute.")):
-                await insert("notifications", {"user_id": uid, "type": "no_show", "title": text,
-                                               "data": {"booking_id": b["id"]}}, service=True)
-            await patch("bookings", {"id": f"eq.{b['id']}"}, {"status": "in_progress"}, service=True)
+        try:
+            joined = {e["user_id"] for e in await select("session_events", {
+                "booking_id": f"eq.{b['id']}", "event_type": "eq.joined", "select": "user_id"}, service=True)}
+            mentor_in, learner_in = b["mentor_id"] in joined, b["learner_id"] in joined
+            if not mentor_in:
+                # mentor absent (alone or with learner absent too): refund learner, strike only if the learner showed up
+                await rpc("refund_booking", {"p_booking_id": b["id"], "p_strike_mentor": learner_in}, service=True)
+            elif not learner_in:
+                # learner absent: flag both sides; mentor can raise a dispute / admin decides (SRS: "flags an absent learner")
+                for uid, text in ((b["learner_id"], "You missed your session."),
+                                  (b["mentor_id"], "The learner did not join. You can raise a dispute.")):
+                    await insert("notifications", {"user_id": uid, "type": "no_show", "title": text,
+                                                   "data": {"booking_id": b["id"]}}, service=True)
+                await patch("bookings", {"id": f"eq.{b['id']}"}, {"status": "in_progress"}, service=True)
+        except Exception as err:
+            print(f"[Sweeper] Error processing booking {b['id']}: {err}")
 
 
 @app.get("/health")

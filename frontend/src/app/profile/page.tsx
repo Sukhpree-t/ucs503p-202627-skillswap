@@ -23,6 +23,7 @@ import {
   deleteProfileSkill,
   UserProfile,
   getAuthToken,
+  API_BASE,
 } from "@/lib/api";
 
 const PRESET_SKILLS = [
@@ -83,7 +84,7 @@ export default function ProfilePage() {
     try {
       const token = getAuthToken() || "";
       if (!token) return;
-      const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8001"}/auth/google/status`, {
+      const res = await fetch(`${API_BASE}/auth/google/status`, {
         headers: { Authorization: `Bearer ${token}` },
       });
       if (res.ok) {
@@ -115,7 +116,7 @@ export default function ProfilePage() {
     setGoogleLoading(true);
     try {
       const token = getAuthToken() || "";
-      const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8001"}/auth/google/disconnect`, {
+      const res = await fetch(`${API_BASE}/auth/google/disconnect`, {
         method: "DELETE",
         headers: { Authorization: `Bearer ${token}` },
       });
@@ -544,7 +545,7 @@ export default function ProfilePage() {
                     const token = getAuthToken() || "";
                     try {
                       const res = await fetch(
-                        `${process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8001"}/auth/google/authorize`,
+                        `${API_BASE}/auth/google/authorize`,
                         { headers: { Authorization: `Bearer ${token}` } }
                       );
                       const data = await res.json();

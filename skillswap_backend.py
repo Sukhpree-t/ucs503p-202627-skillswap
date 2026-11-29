@@ -638,6 +638,31 @@ async def book(
                 conn.execute("UPDATE availability_slots SET status = 'booked' WHERE id = ?", (body.slot_id,))
         except Exception:
             pass
+
+        # Attempt to auto-generate Google Meet link if mentor is connected
+        try:
+            b_info = (await select("bookings", {"id": f"eq.{booking_id}", "select": "mentor_id,scheduled_start,scheduled_end"}, service=True))[0]
+            mentor_id = b_info["mentor_id"]
+            start_dt = datetime.fromisoformat(b_info["scheduled_start"].replace("Z", "+00:00"))
+            end_dt = datetime.fromisoformat(b_info["scheduled_end"].replace("Z", "+00:00"))
+            
+            token = await skillswap_google.get_access_token_for_user(mentor_id)
+            if token:
+                booking_url = f"{FRONTEND_ORIGIN}/sessions/{booking_id}"
+                event_id, meet_url, _ = await skillswap_google.create_calendar_meet_event(token, booking_id, start_dt, end_dt, booking_url)
+                if meet_url:
+                    await patch("bookings", {"id": f"eq.{booking_id}"}, {
+                        "meeting_url": meet_url,
+                        "meeting_provider": "google_meet",
+                        "calendar_event_id": event_id
+                    }, service=True)
+                    await insert("session_events", {
+                        "booking_id": booking_id,
+                        "event_type": "meet_link_created"
+                    }, service=True)
+        except Exception as ge:
+            print(f"[Warning] Google Meet link creation on booking failed: {ge}")
+
         return {"booking_id": booking_id, "status": "confirmed"}
     except HTTPException:
         raise
@@ -686,8 +711,19 @@ async def booking_ics(booking_id: str, user: Caller = Depends(current_user)):
 # ----------------------------------------------------------------------------
 # 3. SESSION  (UC-06 / FR13, FR23)  join token + heartbeats
 # ----------------------------------------------------------------------------
+class ManualLinkIn(BaseModel):
+    meeting_url: str
+
+
 async def get_booking_for(user: Caller, booking_id: str) -> dict:
-    rows = await select("bookings", {"id": f"eq.{booking_id}", "select": "*"}, token=user.token)
+    rows = await select(
+        "bookings",
+        {
+            "id": f"eq.{booking_id}",
+            "select": "*,mentor:profiles!bookings_mentor_id_fkey(id,full_name,campus_email),learner:profiles!bookings_learner_id_fkey(id,full_name,campus_email)",
+        },
+        service=True,
+    )
     if not rows or user.id not in (rows[0]["learner_id"], rows[0]["mentor_id"]):
         raise HTTPException(403, "UNAUTHORIZED_PARTICIPANT: You are not a participant in this booking.")
     return rows[0]
@@ -695,8 +731,56 @@ async def get_booking_for(user: Caller, booking_id: str) -> dict:
 
 @app.get("/bookings/{booking_id}")
 @app.get("/api/v1/bookings/{booking_id}")
+@app.get("/sessions/{booking_id}")
+@app.get("/api/v1/sessions/{booking_id}")
 async def get_booking_details(booking_id: str, user: Caller = Depends(current_user)):
-    return await get_booking_for(user, booking_id)
+    b = await get_booking_for(user, booking_id)
+    now = datetime.now(timezone.utc)
+    start = datetime.fromisoformat(b["scheduled_start"].replace("Z", "+00:00"))
+    end = datetime.fromisoformat(b["scheduled_end"].replace("Z", "+00:00"))
+    
+    is_mentor = (user.id == b["mentor_id"])
+    window_open = (now >= start - JOIN_EARLY) and (now <= end + ROOM_AFTER_END)
+    
+    if now < start - JOIN_EARLY:
+        window_status = "upcoming"
+    elif now > end + ROOM_AFTER_END:
+        window_status = "ended"
+    else:
+        window_status = "active"
+
+    # Auto-generate Google Meet link if not set yet and mentor has Google connected
+    if not b.get("meeting_url"):
+        try:
+            token = await skillswap_google.get_access_token_for_user(b["mentor_id"])
+            if token:
+                booking_url = f"{FRONTEND_ORIGIN}/sessions/{booking_id}"
+                event_id, meet_url, _ = await skillswap_google.create_calendar_meet_event(token, booking_id, start, end, booking_url)
+                if meet_url:
+                    await patch("bookings", {"id": f"eq.{booking_id}"}, {
+                        "meeting_url": meet_url,
+                        "meeting_provider": "google_meet",
+                        "calendar_event_id": event_id
+                    }, service=True)
+                    b["meeting_url"] = meet_url
+                    b["meeting_provider"] = "google_meet"
+                    await insert("session_events", {
+                        "booking_id": booking_id,
+                        "event_type": "meet_link_created"
+                    }, service=True)
+        except Exception as ge:
+            print(f"[Warning] Auto-generating Meet link failed: {ge}")
+
+    # Gated access: return meeting_url only to participants during window (or mentor anytime)
+    visible_url = b.get("meeting_url") if (window_open or is_mentor) else None
+
+    return {
+        **b,
+        "is_mentor": is_mentor,
+        "window_open": window_open,
+        "window_status": window_status,
+        "meeting_url": visible_url,
+    }
 
 
 @app.post("/sessions/{booking_id}/join")
@@ -709,94 +793,61 @@ async def join_session(booking_id: str, user: Caller = Depends(current_user)):
     now = datetime.now(timezone.utc)
     start = datetime.fromisoformat(b["scheduled_start"].replace("Z", "+00:00"))
     end = datetime.fromisoformat(b["scheduled_end"].replace("Z", "+00:00"))
-    if now < start - JOIN_EARLY:
-        raise HTTPException(425, f"SESSION_NOT_STARTED: The room opens 10 minutes before the session. It starts at {b['scheduled_start']}.")
-    if now > end + ROOM_AFTER_END:
-        raise HTTPException(410, "SESSION_WINDOW_EXPIRED: This session room has expired.")
-
-    # 1. Daily.co Room Provisioning (with 3 retries)
-    try:
-        daily_room = await asyncio.to_thread(
-            skillswap_daily.create_room,
-            booking_id=booking_id,
-            scheduled_start=start,
-            scheduled_end=end,
-            max_retries=3,
-        )
-    except skillswap_daily.DailyRoomCreationError as e:
-        # Failure recovery (US-14 AC): return 503, refund_booking (no strike), notify both users
-        logger.error("Daily room creation failed for booking %s: %s", booking_id, e)
-        try:
-            await asyncio.to_thread(skillswap_rpc.refund_booking_rpc, booking_id=booking_id, strike_mentor=False)
-        except Exception as ref_err:
-            logger.error("Error executing refund_booking for %s: %s", booking_id, ref_err)
-        raise HTTPException(503, "ROOM_CREATION_FAILED: Failed to create video room. Booking cancelled and escrow refunded.")
-
-    room_name = daily_room["room_name"]
-    video_domain = daily_room["domain"]
-    expires_at = end + ROOM_AFTER_END
-    expires_at_iso = expires_at.isoformat()
+    
     is_mentor = (user.id == b["mentor_id"])
+    window_open = (now >= start - JOIN_EARLY) and (now <= end + ROOM_AFTER_END)
 
-    # 2. Daily.co Meeting Token Generation (room-scoped, short-lived, eject_at_token_exp: true)
-    prof_rows = await select("profiles", {"id": f"eq.{user.id}", "select": "full_name"}, service=True)
-    user_name = prof_rows[0]["full_name"] if prof_rows else "Participant"
+    if not window_open and not is_mentor:
+        if now < start - JOIN_EARLY:
+            raise HTTPException(425, f"SESSION_NOT_STARTED: The Meet link unlocks 10 minutes before the session at {b['scheduled_start']}.")
+        if now > end + ROOM_AFTER_END:
+            raise HTTPException(410, "SESSION_WINDOW_EXPIRED: This session window has expired.")
+
+    # Record join_clicked audit event
     try:
-        meeting_token = await asyncio.to_thread(
-            skillswap_daily.create_meeting_token,
-            room_name=room_name,
-            user_id=user.id,
-            user_name=user_name,
-            is_mentor=is_mentor,
-            scheduled_start=start,
-            scheduled_end=end,
-        )
-    except Exception as e:
-        logger.error("Failed to create meeting token for booking %s: %s", booking_id, e)
-        raise HTTPException(500, f"Failed to generate meeting token: {e}")
-
-    # 3. Atomic Database Operations via Postgres RPC (re-validates inside PG, inserts session_rooms, session_tokens, session_events('joined'))
-    jti = str(uuid.uuid4())
-    try:
-        await asyncio.to_thread(
-            skillswap_rpc.join_session_rpc,
-            booking_id=booking_id,
-            user_id=user.id,
-            room_name=room_name,
-            video_domain=video_domain,
-            expires_at_iso=expires_at_iso,
-            jti=jti,
-            video_provider="daily",
-        )
-    except Exception as e:
-        err_str = str(e)
-        if "SESSION_NOT_STARTED" in err_str:
-            raise HTTPException(425, "SESSION_NOT_STARTED: The room opens 10 minutes before the session.")
-        if "SESSION_WINDOW_EXPIRED" in err_str:
-            raise HTTPException(410, "SESSION_WINDOW_EXPIRED: This session room has expired.")
-        if "ESCROW_NOT_HELD" in err_str:
-            raise HTTPException(400, "ESCROW_NOT_HELD: This session escrow is no longer active.")
-        if "FORBIDDEN" in err_str:
-            raise HTTPException(403, "FORBIDDEN: You are not part of this booking.")
-        raise HTTPException(500, f"Failed to record session join: {err_str}")
-
-    # 4. Redis presence tracking
-    if redis:
-        await redis.set(f"hb:{booking_id}:{user.id}", "1", ex=HEARTBEAT_TTL_SECONDS)
+        await insert("session_events", {
+            "booking_id": booking_id,
+            "event_type": "join_clicked"
+        }, service=True)
+    except Exception:
+        pass
 
     if b["status"] == "confirmed":
         await patch("bookings", {"id": f"eq.{booking_id}"}, {"status": "in_progress"}, service=True)
 
-    # Note: URL does NOT contain the token! The token is returned separately for daily-js join({ url, token }).
-    clean_url = f"https://{video_domain}/{room_name}"
     return {
-        "room_name": room_name,
-        "url": clean_url,
-        "token": meeting_token,
-        "jti": jti,
-        "expires_at": expires_at_iso,
-        "is_owner": is_mentor,
+        "booking_id": booking_id,
+        "meeting_url": b.get("meeting_url"),
+        "meeting_provider": b.get("meeting_provider", "none"),
+        "window_open": window_open,
+        "is_mentor": is_mentor,
+        "scheduled_start": b["scheduled_start"],
+        "scheduled_end": b["scheduled_end"],
     }
+
+
+@app.post("/sessions/{booking_id}/manual-link")
+@app.post("/api/v1/sessions/{booking_id}/manual-link")
+async def set_manual_meeting_link(booking_id: str, body: ManualLinkIn, user: Caller = Depends(current_user)):
+    b = await get_booking_for(user, booking_id)
+    if user.id != b["mentor_id"]:
+        raise HTTPException(403, "Only the mentor can set the meeting link for this session.")
+    url = body.meeting_url.strip()
+    if not url.startswith("http://") and not url.startswith("https://"):
+        raise HTTPException(400, "Invalid URL. Please provide a full meeting link (e.g. https://meet.google.com/...)")
+    
+    await patch("bookings", {"id": f"eq.{booking_id}"}, {
+        "meeting_url": url,
+        "meeting_provider": "manual"
+    }, service=True)
+    try:
+        await insert("session_events", {
+            "booking_id": booking_id,
+            "event_type": "meet_link_manual"
+        }, service=True)
+    except Exception:
+        pass
+    return {"status": "ok", "meeting_url": url, "meeting_provider": "manual"}
 
 
 @app.post("/sessions/{booking_id}/heartbeat")

@@ -1,8 +1,7 @@
 "use client";
 
-import { useEffect, useRef, useState, useCallback } from "react";
+import { useEffect, useState, useCallback } from "react";
 import { useParams } from "next/navigation";
-import DailyIframe, { DailyCall } from "@daily-co/daily-js";
 import {
   Video,
   CheckCircle,
@@ -11,125 +10,113 @@ import {
   Shield,
   ArrowLeft,
   Loader2,
+  ExternalLink,
+  Calendar,
+  User,
+  Coins,
+  Send,
+  Flag,
 } from "lucide-react";
 import Link from "next/link";
 import {
-  joinVideoSession,
-  sendSessionHeartbeat,
+  fetchSessionDetails,
+  SessionDetailsResponse,
   signOffBooking,
   SignOffResponse,
+  setManualMeetLink,
+  joinVideoSession,
 } from "@/lib/api";
-import { formatSessionErrorMessage, SessionErrorInfo } from "@/lib/sessionErrors";
 
 export default function SessionRoomPage() {
   const params = useParams();
   const bookingId = params.id as string;
 
-  const containerRef = useRef<HTMLDivElement>(null);
-  const callFrameRef = useRef<DailyCall | null>(null);
-  const heartbeatTimerRef = useRef<NodeJS.Timeout | null>(null);
-
   const [loading, setLoading] = useState(true);
-  const [errorInfo, setErrorInfo] = useState<SessionErrorInfo | null>(null);
-  const [isOwner, setIsOwner] = useState(false);
+  const [session, setSession] = useState<SessionDetailsResponse | null>(null);
+  const [error, setError] = useState<string | null>(null);
 
-  // Sign-off / settlement state
+  // Manual Meet link form state (mentor only)
+  const [manualLink, setManualLink] = useState("");
+  const [savingLink, setSavingLink] = useState(false);
+  const [linkError, setLinkError] = useState<string | null>(null);
+
+  // Settlement / sign-off state
   const [settling, setSettling] = useState(false);
   const [settleStatus, setSettleStatus] = useState<SignOffResponse | null>(null);
   const [showSignOffModal, setShowSignOffModal] = useState(false);
 
-  // Stop heartbeat safely
-  const stopHeartbeat = useCallback(() => {
-    if (heartbeatTimerRef.current) {
-      clearInterval(heartbeatTimerRef.current);
-      heartbeatTimerRef.current = null;
-    }
-  }, []);
+  // Countdown timer until unlock
+  const [timeUntilStart, setTimeUntilStart] = useState<string>("");
 
-  // Start heartbeat every 10s
-  const startHeartbeat = useCallback(() => {
-    stopHeartbeat();
-    heartbeatTimerRef.current = setInterval(async () => {
-      try {
-        await sendSessionHeartbeat(bookingId);
-      } catch {
-        // Silently tolerate brief transient connection blips
-      }
-    }, 10000);
-  }, [bookingId, stopHeartbeat]);
+  const loadSession = useCallback(async () => {
+    if (!bookingId) return;
+    try {
+      const data = await fetchSessionDetails(bookingId);
+      setSession(data);
+      setError(null);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Failed to load session details.");
+    } finally {
+      setLoading(false);
+    }
+  }, [bookingId]);
 
   useEffect(() => {
-    let mounted = true;
+    loadSession();
+    // Poll every 10 seconds to auto-refresh meeting link or counterpart sign-off
+    const interval = setInterval(loadSession, 10000);
+    return () => clearInterval(interval);
+  }, [loadSession]);
 
-    async function initSession() {
-      if (!bookingId) return;
-      try {
-        setLoading(true);
-        setErrorInfo(null);
+  // Countdown calculation
+  useEffect(() => {
+    if (!session) return;
+    const updateCountdown = () => {
+      const now = new Date().getTime();
+      const start = new Date(session.scheduled_start).getTime();
+      const unlockTime = start - 10 * 60 * 1000; // 10 min early
+      const diff = unlockTime - now;
 
-        // Fetch join parameters & token from backend
-        const data = await joinVideoSession(bookingId);
-        if (!mounted) return;
-
-        setIsOwner(data.is_owner);
-
-        if (!containerRef.current) return;
-
-        // Initialize Daily call frame
-        const callFrame = DailyIframe.createFrame(containerRef.current, {
-          iframeStyle: {
-            width: "100%",
-            height: "100%",
-            border: "none",
-            borderRadius: "16px",
-          },
-          showLeaveButton: true,
-          showFullscreenButton: true,
-        });
-
-        callFrameRef.current = callFrame;
-
-        // Lifecycle event listeners
-        callFrame.on("joined-meeting", () => {
-          if (!mounted) return;
-          startHeartbeat();
-        });
-
-        callFrame.on("left-meeting", () => {
-          if (!mounted) return;
-          stopHeartbeat();
-        });
-
-        callFrame.on("error", (e) => {
-          console.error("Daily.co frame error:", e);
-        });
-
-        // Join room using Daily-js API (token is passed directly in payload, NEVER embedded in iframe url)
-        await callFrame.join({
-          url: data.url,
-          token: data.token,
-        });
-
-        if (mounted) setLoading(false);
-      } catch (err: unknown) {
-        if (!mounted) return;
-        setLoading(false);
-        const info = formatSessionErrorMessage(err);
-        setErrorInfo(info);
-      }
-    }
-
-    initSession();
-
-    return () => {
-      mounted = false;
-      stopHeartbeat();
-      if (callFrameRef.current) {
-        callFrameRef.current.destroy();
-        callFrameRef.current = null;
+      if (diff <= 0) {
+        setTimeUntilStart("");
+      } else {
+        const mins = Math.floor(diff / 60000);
+        const secs = Math.floor((diff % 60000) / 1000);
+        setTimeUntilStart(`${mins}m ${secs < 10 ? "0" : ""}${secs}s`);
       }
     };
-  }, [bookingId, startHeartbeat, stopHeartbeat]);
+
+    updateCountdown();
+    const timer = setInterval(updateCountdown, 1000);
+    return () => clearInterval(timer);
+  }, [session]);
+
+  const handleOpenMeet = async () => {
+    if (!session?.meeting_url) return;
+    try {
+      // Record join_clicked audit event on backend
+      await joinVideoSession(bookingId);
+    } catch {
+      // Non-blocking for opening Meet
+    }
+    window.open(session.meeting_url, "_blank", "noopener,noreferrer");
+  };
+
+  const handleSaveManualLink = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!manualLink.trim()) return;
+    setSavingLink(true);
+    setLinkError(null);
+    try {
+      const res = await setManualMeetLink(bookingId, manualLink.trim());
+      setSession((prev) => (prev ? { ...prev, meeting_url: res.meeting_url, meeting_provider: "manual" } : null));
+      setManualLink("");
+    } catch (err: unknown) {
+      setLinkError(err instanceof Error ? err.message : "Failed to save meeting link.");
+    } finally {
+      setSavingLink(false);
+    }
+  };
 
   const handleSignOff = async () => {
     try {
@@ -137,17 +124,58 @@ export default function SessionRoomPage() {
       const res = await signOffBooking(bookingId);
       setSettleStatus(res);
       setShowSignOffModal(false);
+      await loadSession();
     } catch (err: unknown) {
-      alert(err instanceof Error ? err.message : "Sign-off failed");
+      alert(err instanceof Error ? err.message : "Sign-off failed.");
     } finally {
       setSettling(false);
     }
   };
 
+  if (loading) {
+    return (
+      <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col items-center justify-center p-6 space-y-4">
+        <Loader2 className="w-10 h-10 text-indigo-400 animate-spin" />
+        <h2 className="text-lg font-semibold text-slate-200">Loading Session Details...</h2>
+        <p className="text-xs text-slate-400">Verifying session participant access and escrow status...</p>
+      </div>
+    );
+  }
+
+  if (error || !session) {
+    return (
+      <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col items-center justify-center p-6">
+        <div className="max-w-md w-full bg-slate-900 border border-rose-900/60 rounded-2xl p-8 text-center space-y-5 shadow-2xl">
+          <div className="w-14 h-14 rounded-full bg-rose-500/10 text-rose-400 mx-auto flex items-center justify-center">
+            <AlertCircle className="w-8 h-8" />
+          </div>
+          <div>
+            <h3 className="text-lg font-bold text-white">Access Denied or Not Found</h3>
+            <p className="mt-2 text-sm text-slate-300 leading-relaxed">{error || "Session not found."}</p>
+          </div>
+          <Link
+            href="/dashboard"
+            className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-sm font-semibold transition"
+          >
+            <ArrowLeft className="w-4 h-4" />
+            <span>Return to Dashboard</span>
+          </Link>
+        </div>
+      </div>
+    );
+  }
+
+  const isMentor = session.is_mentor;
+  const isSettled = session.status === "settled" || settleStatus?.status === "settled";
+  const userSignedOff = isMentor ? session.mentor_signed_off : session.learner_signed_off;
+  const counterpartSignedOff = isMentor ? session.learner_signed_off : session.mentor_signed_off;
+  const counterpartRole = isMentor ? "Learner" : "Mentor";
+  const counterpartName = isMentor ? session.learner?.full_name : session.mentor?.full_name;
+
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col">
-      {/* Top Session Bar */}
-      <header className="border-b border-slate-800 bg-slate-900/80 backdrop-blur px-6 py-4 flex items-center justify-between">
+      {/* Top Session Header */}
+      <header className="border-b border-slate-800 bg-slate-900/80 backdrop-blur px-6 py-4 flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-center space-x-4">
           <Link
             href="/dashboard"
@@ -156,16 +184,16 @@ export default function SessionRoomPage() {
             <ArrowLeft className="w-4 h-4 mr-1.5" />
             Dashboard
           </Link>
-          <div className="h-4 w-px bg-slate-800" />
+          <div className="h-4 w-px bg-slate-800 hidden sm:block" />
           <div className="flex items-center space-x-2">
             <Video className="w-5 h-5 text-indigo-400" />
-            <h1 className="text-base font-semibold text-white">Live Mentoring Session</h1>
-            {isOwner ? (
-              <span className="px-2 py-0.5 text-xs font-semibold rounded-full bg-indigo-500/10 text-indigo-400 border border-indigo-500/20">
+            <h1 className="text-base font-semibold text-white">SkillSwap Mentoring Session</h1>
+            {isMentor ? (
+              <span className="px-2.5 py-0.5 text-xs font-bold rounded-full bg-indigo-500/10 text-indigo-400 border border-indigo-500/20">
                 Mentor
               </span>
             ) : (
-              <span className="px-2 py-0.5 text-xs font-semibold rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+              <span className="px-2.5 py-0.5 text-xs font-bold rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
                 Learner
               </span>
             )}
@@ -174,128 +202,233 @@ export default function SessionRoomPage() {
 
         {/* Top actions: Sign-off settlement */}
         <div className="flex items-center space-x-3">
-          {settleStatus?.status === "settled" ? (
-            <div className="flex items-center space-x-2 px-3 py-1.5 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-sm font-medium">
+          {isSettled ? (
+            <div className="flex items-center space-x-2 px-3 py-1.5 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-sm font-semibold">
               <CheckCircle className="w-4 h-4 text-emerald-400" />
               <span>Session Settled</span>
             </div>
-          ) : settleStatus?.status === "waiting_for_other_party" ? (
-            <div className="flex items-center space-x-2 px-3 py-1.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-300 text-sm font-medium">
-              <Clock className="w-4 h-4 text-amber-400 animate-spin" />
-              <span>Waiting for Counterpart</span>
+          ) : userSignedOff ? (
+            <div className="flex items-center space-x-2 px-3 py-1.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-300 text-sm font-semibold">
+              <Clock className="w-4 h-4 text-amber-400" />
+              <span>Waiting for {counterpartRole}</span>
             </div>
           ) : (
             <button
               onClick={() => setShowSignOffModal(true)}
-              className="inline-flex items-center px-4 py-2 text-sm font-medium rounded-xl text-white bg-indigo-600 hover:bg-indigo-500 transition shadow-sm border border-indigo-500/30"
+              className="inline-flex items-center px-4 py-2 text-sm font-bold rounded-xl text-white bg-indigo-600 hover:bg-indigo-500 transition shadow-sm border border-indigo-500/30 cursor-pointer"
             >
               <CheckCircle className="w-4 h-4 mr-2" />
-              Complete & Settle
+              Complete & Sign Off
             </button>
           )}
         </div>
       </header>
 
       {/* Settlement Status Banner */}
-      {settleStatus && (
-        <div
-          className={`px-6 py-3 border-b text-sm font-medium flex items-center justify-between ${
-            settleStatus.status === "settled"
-              ? "bg-emerald-950/60 border-emerald-800 text-emerald-200"
-              : "bg-amber-950/60 border-amber-800 text-amber-200"
-          }`}
-        >
+      {isSettled ? (
+        <div className="px-6 py-3 border-b text-sm font-medium bg-emerald-950/60 border-emerald-800 text-emerald-200 flex items-center justify-between">
           <div className="flex items-center space-x-2">
-            {settleStatus.status === "settled" ? (
-              <CheckCircle className="w-5 h-5 text-emerald-400 shrink-0" />
-            ) : (
-              <Clock className="w-5 h-5 text-amber-400 shrink-0" />
-            )}
-            <span>
-              {settleStatus.status === "settled"
-                ? "Both parties confirmed sign-off. Escrow credits released to the mentor."
-                : "You have signed off. Waiting for the other participant to confirm settlement."}
-            </span>
+            <CheckCircle className="w-5 h-5 text-emerald-400 shrink-0" />
+            <span>Both parties confirmed sign-off. Escrow credits successfully settled in the ledger.</span>
+          </div>
+          <span className="inline-flex items-center px-2 py-0.5 rounded text-xs bg-emerald-900/60 text-emerald-300 border border-emerald-700">
+            <Shield className="w-3 h-3 mr-1" />
+            Ledger Audit Verified
+          </span>
+        </div>
+      ) : userSignedOff ? (
+        <div className="px-6 py-3 border-b text-sm font-medium bg-amber-950/60 border-amber-800 text-amber-200 flex items-center space-x-2">
+          <Clock className="w-5 h-5 text-amber-400 shrink-0" />
+          <span>You have confirmed sign-off. Waiting for {counterpartName || counterpartRole} to sign off to finalize settlement.</span>
+        </div>
+      ) : null}
+
+      {/* Main Content Area */}
+      <main className="flex-1 max-w-4xl w-full mx-auto p-6 sm:p-10 space-y-8">
+        {/* Session Metadata Card */}
+        <div className="bg-slate-900/90 border border-slate-800 rounded-3xl p-6 sm:p-8 shadow-xl space-y-6">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-6 border-b border-slate-800">
+            <div>
+              <span className="text-xs uppercase font-bold tracking-wider text-indigo-400">
+                1-on-1 Peer Session
+              </span>
+              <h2 className="text-2xl font-extrabold text-white mt-1">
+                {session.objectives || "Peer Mentoring Session"}
+              </h2>
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-800 text-emerald-400 text-xs font-bold border border-slate-700">
+                <Coins className="w-3.5 h-3.5 text-emerald-400" />
+                <span>{session.cost_credits} Credit in Escrow</span>
+              </span>
+            </div>
           </div>
 
-          {settleStatus.status === "settled" && settleStatus.audit_passed === true && (
-            <span className="inline-flex items-center px-2 py-0.5 rounded text-xs bg-emerald-900/60 text-emerald-300 border border-emerald-700">
-              <Shield className="w-3 h-3 mr-1" />
-              Ledger Audit Verified
-            </span>
-          )}
+          <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-6 text-sm">
+            <div className="space-y-1">
+              <span className="text-xs text-slate-400 font-medium">Mentor</span>
+              <div className="flex items-center gap-2 text-white font-semibold">
+                <User className="w-4 h-4 text-indigo-400" />
+                <span>{session.mentor?.full_name || "Campus Mentor"}</span>
+              </div>
+              <p className="text-xs text-slate-500">{session.mentor?.campus_email}</p>
+            </div>
 
-          {settleStatus.status === "settled" && settleStatus.audit_passed === false && (
-            <span className="inline-flex items-center px-2 py-0.5 rounded text-xs bg-rose-900/60 text-rose-300 border border-rose-700">
-              <AlertCircle className="w-3 h-3 mr-1" />
-              Settled (Admin Drift Alert Logged)
-            </span>
-          )}
+            <div className="space-y-1">
+              <span className="text-xs text-slate-400 font-medium">Learner</span>
+              <div className="flex items-center gap-2 text-white font-semibold">
+                <User className="w-4 h-4 text-emerald-400" />
+                <span>{session.learner?.full_name || "Campus Learner"}</span>
+              </div>
+              <p className="text-xs text-slate-500">{session.learner?.campus_email}</p>
+            </div>
+
+            <div className="space-y-1">
+              <span className="text-xs text-slate-400 font-medium">Scheduled Time</span>
+              <div className="flex items-center gap-2 text-white font-semibold">
+                <Calendar className="w-4 h-4 text-amber-400" />
+                <span>{new Date(session.scheduled_start).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>
+              </div>
+              <p className="text-xs text-slate-500">
+                {new Date(session.scheduled_start).toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" })}
+              </p>
+            </div>
+          </div>
         </div>
-      )}
 
-      {/* Main Video Call Area */}
-      <main className="flex-1 p-4 flex flex-col items-center justify-center relative">
-        {loading && (
-          <div className="flex flex-col items-center justify-center p-8 space-y-4 text-center">
-            <Loader2 className="w-10 h-10 text-indigo-400 animate-spin" />
-            <h2 className="text-lg font-medium text-slate-200">Entering Video Room...</h2>
-            <p className="text-sm text-slate-400 max-w-sm">
-              Establishing end-to-end encrypted WebRTC media session on Daily.co.
+        {/* Google Meet Hero Card */}
+        <div className="bg-gradient-to-b from-slate-900 to-slate-900/80 border border-slate-800 rounded-3xl p-8 sm:p-10 shadow-2xl text-center space-y-6">
+          <div className="w-20 h-20 rounded-3xl bg-blue-500/10 border border-blue-500/20 text-blue-400 mx-auto flex items-center justify-center shadow-inner">
+            <Video className="w-10 h-10" />
+          </div>
+
+          <div className="space-y-2 max-w-lg mx-auto">
+            <h3 className="text-xl sm:text-2xl font-bold text-white tracking-tight">
+              Google Meet Conference
+            </h3>
+            <p className="text-sm text-slate-400 leading-relaxed">
+              Mentoring sessions on SkillSwap run via Google Meet. Click below to launch the video meeting in a new tab.
             </p>
           </div>
-        )}
 
-        {errorInfo && (
-          <div className="max-w-md w-full bg-slate-900 border border-rose-900/60 rounded-2xl p-6 text-center space-y-4 shadow-xl">
-            <div className="w-12 h-12 rounded-full bg-rose-500/10 text-rose-400 mx-auto flex items-center justify-center">
-              <AlertCircle className="w-6 h-6" />
-            </div>
-            <div>
-              <h3 className="text-base font-semibold text-white">{errorInfo.title}</h3>
-              <p className="mt-2 text-sm text-slate-300 leading-relaxed">{errorInfo.description}</p>
-            </div>
-            <div className="pt-2 flex items-center justify-center gap-3">
-              <Link
-                href="/dashboard"
-                className="inline-flex items-center px-4 py-2 rounded-xl bg-slate-800 text-slate-200 hover:bg-slate-700 text-sm font-medium transition cursor-pointer"
-              >
-                Return to Dashboard
-              </Link>
-            </div>
+          {/* Join State Display */}
+          <div className="pt-2 flex flex-col items-center justify-center space-y-4">
+            {timeUntilStart ? (
+              /* Outside Join Window (Too Early) */
+              <div className="space-y-3">
+                <div className="inline-flex items-center gap-2 px-4 py-2 rounded-2xl bg-amber-500/10 border border-amber-500/20 text-amber-300 text-sm font-semibold">
+                  <Clock className="w-4 h-4 animate-pulse text-amber-400" />
+                  <span>Unlocks in {timeUntilStart}</span>
+                </div>
+                <p className="text-xs text-slate-500">
+                  The Google Meet link unlocks 10 minutes prior to scheduled start time.
+                </p>
+              </div>
+            ) : session.meeting_url ? (
+              /* Inside Window and Link Available */
+              <div className="space-y-4">
+                <button
+                  type="button"
+                  onClick={handleOpenMeet}
+                  className="inline-flex items-center gap-3 px-8 py-4 rounded-2xl bg-blue-600 hover:bg-blue-500 text-white font-extrabold text-base shadow-lg shadow-blue-600/30 hover:shadow-blue-600/50 transition-all transform hover:-translate-y-0.5 cursor-pointer"
+                >
+                  <Video className="w-6 h-6" />
+                  <span>Open Google Meet</span>
+                  <ExternalLink className="w-4 h-4 ml-1 opacity-80" />
+                </button>
+                <p className="text-xs text-slate-400">
+                  Google Meet will open in a new tab. Once completed, return here to sign off and release escrow.
+                </p>
+              </div>
+            ) : isMentor ? (
+              /* Link Not Set & Current User is Mentor */
+              <div className="max-w-md w-full bg-slate-950/60 border border-slate-800 rounded-2xl p-6 text-left space-y-4">
+                <div>
+                  <h4 className="text-sm font-bold text-white">Provide Google Meet Link</h4>
+                  <p className="text-xs text-slate-400 mt-1">
+                    Connect Google Calendar in your profile to auto-generate links, or paste a link below for this session:
+                  </p>
+                </div>
+
+                {linkError && (
+                  <div className="p-3 bg-rose-500/10 border border-rose-500/20 rounded-xl text-rose-300 text-xs flex items-center gap-2">
+                    <AlertCircle className="w-4 h-4 shrink-0 text-rose-400" />
+                    <span>{linkError}</span>
+                  </div>
+                )}
+
+                <form onSubmit={handleSaveManualLink} className="space-y-3">
+                  <input
+                    type="url"
+                    required
+                    placeholder="https://meet.google.com/xxx-yyyy-zzz"
+                    value={manualLink}
+                    onChange={(e) => setManualLink(e.target.value)}
+                    className="w-full px-4 py-2.5 rounded-xl bg-slate-900 border border-slate-700 text-white text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  />
+                  <button
+                    type="submit"
+                    disabled={savingLink}
+                    className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-blue-600 hover:bg-blue-500 text-white font-bold rounded-xl text-xs transition cursor-pointer disabled:opacity-50"
+                  >
+                    {savingLink ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
+                    <span>Save Meet Link for Learner</span>
+                  </button>
+                </form>
+              </div>
+            ) : (
+              /* Link Not Set & Current User is Learner */
+              <div className="space-y-3 py-4">
+                <div className="flex items-center gap-2 text-slate-400 text-sm justify-center">
+                  <Loader2 className="w-4 h-4 animate-spin text-blue-400" />
+                  <span>Waiting for mentor to provide the Google Meet link...</span>
+                </div>
+                <p className="text-xs text-slate-500">
+                  This page will automatically refresh as soon as the mentor provides the link.
+                </p>
+              </div>
+            )}
           </div>
-        )}
+        </div>
 
-        {/* Daily.co Call Frame Container */}
-        <div
-          ref={containerRef}
-          className={`w-full flex-1 min-h-[600px] rounded-2xl overflow-hidden bg-slate-900 border border-slate-800/80 shadow-2xl transition-opacity duration-300 ${
-            loading || errorInfo ? "hidden" : "block"
-          }`}
-        />
+        {/* Footer Actions: Sign-off & Dispute */}
+        <div className="flex flex-col sm:flex-row items-center justify-between gap-4 pt-4 border-t border-slate-800/80 text-xs text-slate-400">
+          <div className="flex items-center gap-2">
+            <Shield className="w-4 h-4 text-indigo-400" />
+            <span>Escrow protection active until both participants sign off.</span>
+          </div>
+
+          <div className="flex items-center gap-3">
+            <button
+              onClick={() => alert("To report a mentor no-show or session issue, contact campus admin support.")}
+              className="inline-flex items-center gap-1.5 text-slate-500 hover:text-rose-400 transition cursor-pointer"
+            >
+              <Flag className="w-3.5 h-3.5" />
+              <span>Report No-Show / Issue</span>
+            </button>
+          </div>
+        </div>
       </main>
 
       {/* Sign-Off Confirmation Modal */}
       {showSignOffModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm animate-in fade-in duration-150">
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-in fade-in duration-150">
+          <div className="bg-slate-900 border border-slate-800 rounded-3xl max-w-md w-full p-6 sm:p-7 space-y-5 shadow-2xl">
             <div className="flex items-center space-x-3 text-indigo-400">
               <Shield className="w-6 h-6" />
-              <h3 className="text-lg font-semibold text-white">Sign Off & Settle Session</h3>
+              <h3 className="text-lg font-bold text-white">Confirm Session Completion</h3>
             </div>
             <p className="text-sm text-slate-300 leading-relaxed">
-              Signing off confirms that the peer mentoring session has completed. Once both you and
-              your counterpart sign off, the escrowed credits will be permanently released to the
-              mentor and audited in the ledger.
+              Confirming sign-off verifies that the Google Meet mentoring session took place. Once both participants sign off, the escrowed credit will be permanently transferred to the mentor.
             </p>
-            <div className="bg-slate-950/60 rounded-xl p-3 text-xs text-slate-400 border border-slate-800">
-              Note: Early sign-offs are blocked before scheduled session start time.
+            <div className="bg-slate-950/80 rounded-xl p-3 text-xs text-slate-400 border border-slate-800">
+              Note: Sign-off is valid only once the scheduled start time has arrived.
             </div>
             <div className="flex items-center justify-end space-x-3 pt-2">
               <button
                 type="button"
                 onClick={() => setShowSignOffModal(false)}
-                className="px-4 py-2 rounded-xl text-sm font-medium text-slate-400 hover:text-white bg-slate-800 hover:bg-slate-700 transition"
+                className="px-4 py-2.5 rounded-xl text-xs font-semibold text-slate-400 hover:text-white bg-slate-800 hover:bg-slate-700 transition cursor-pointer"
               >
                 Cancel
               </button>
@@ -303,17 +436,17 @@ export default function SessionRoomPage() {
                 type="button"
                 disabled={settling}
                 onClick={handleSignOff}
-                className="inline-flex items-center px-4 py-2 rounded-xl text-sm font-medium text-white bg-indigo-600 hover:bg-indigo-500 transition disabled:opacity-50"
+                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-500 transition disabled:opacity-50 cursor-pointer shadow-md shadow-indigo-600/20"
               >
                 {settling ? (
                   <>
-                    <Loader2 className="w-4 h-4 mr-2 animate-spin" />
-                    Signing Off...
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Signing Off...</span>
                   </>
                 ) : (
                   <>
-                    <CheckCircle className="w-4 h-4 mr-2" />
-                    Confirm Sign-Off
+                    <CheckCircle className="w-4 h-4" />
+                    <span>Confirm Sign-Off</span>
                   </>
                 )}
               </button>

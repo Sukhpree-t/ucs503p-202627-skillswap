@@ -405,3 +405,57 @@ async def google_disconnect(user=Depends(_require_user)):
             "Their Meet links remain valid." if upcoming_count > 0 else None
         ),
     }
+
+
+# ---------------------------------------------------------------------------
+# Google Calendar & Meet Event Creation Helper
+# ---------------------------------------------------------------------------
+async def create_calendar_meet_event(
+    access_token: str,
+    booking_id: str,
+    start: datetime,
+    end: datetime,
+    booking_page_url: str,
+) -> tuple[str, str, str]:
+    """
+    Create a private Google Calendar event with conferenceData (Meet).
+    Learner is NOT added as attendee (privacy + link gating).
+    Title: "SkillSwap session"
+    Description: only the booking page URL.
+    Returns (calendar_event_id, meeting_url, conference_id).
+    """
+    body = {
+        "summary": "SkillSwap session",
+        "description": booking_page_url,
+        "start": {"dateTime": start.isoformat()},
+        "end": {"dateTime": end.isoformat()},
+        "conferenceData": {
+            "createRequest": {
+                "requestId": f"booking-{booking_id}",
+                "conferenceSolutionKey": {"type": "hangoutsMeet"},
+            }
+        },
+        "visibility": "private",
+    }
+    client = _http or httpx.AsyncClient()
+    try:
+        res = await client.post(
+            "https://www.googleapis.com/calendar/v3/calendars/primary/events?conferenceDataVersion=1",
+            headers={"Authorization": f"Bearer {access_token}"},
+            json=body,
+            timeout=12,
+        )
+        if res.status_code not in (200, 201):
+            return "", "", ""
+        data = res.json()
+        event_id = data.get("id", "")
+        conf = data.get("conferenceData", {})
+        meet_url = ""
+        for ep in conf.get("entryPoints", []):
+            if ep.get("entryPointType") == "video":
+                meet_url = ep.get("uri", "")
+                break
+        conference_id = conf.get("conferenceId", "")
+        return event_id, meet_url, conference_id
+    except Exception:
+        return "", "", ""

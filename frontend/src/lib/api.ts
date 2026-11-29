@@ -372,3 +372,41 @@ export async function signOffBooking(bookingId: string): Promise<SignOffResponse
   });
 }
 
+export interface SessionDetailsResponse {
+  id: string;
+  slot_id: string;
+  learner_id: string;
+  mentor_id: string;
+  scheduled_start: string;
+  scheduled_end: string;
+  status: string;
+  escrow_status: string;
+  cost_credits: number;
+  objectives?: string;
+  meeting_url?: string | null;
+  meeting_provider?: string;
+  calendar_event_id?: string | null;
+  learner_signed_off: boolean;
+  mentor_signed_off: boolean;
+  settled_at?: string | null;
+  is_mentor: boolean;
+  window_open: boolean;
+  window_status: "upcoming" | "active" | "ended";
+  mentor?: { id: string; full_name: string; campus_email: string };
+  learner?: { id: string; full_name: string; campus_email: string };
+}
+
+export async function fetchSessionDetails(bookingId: string): Promise<SessionDetailsResponse> {
+  return apiRequest<SessionDetailsResponse>(`/api/v1/sessions/${bookingId}`);
+}
+
+export async function setManualMeetLink(
+  bookingId: string,
+  meetingUrl: string
+): Promise<{ status: string; meeting_url: string }> {
+  return apiRequest<{ status: string; meeting_url: string }>(`/api/v1/sessions/${bookingId}/manual-link`, {
+    method: "POST",
+    body: JSON.stringify({ meeting_url: meetingUrl }),
+  });
+}
+

@@ -49,10 +49,14 @@ JITSI_APP_SECRET = os.environ.get("JITSI_APP_SECRET", "change-me")
 FRONTEND_ORIGIN = os.environ.get("FRONTEND_ORIGIN", "http://localhost:3000")
 JWT_SECRET = os.environ.get("JWT_SECRET", "skillswap-dev-secret-ucs503-2026")
 USE_LOCAL_DB = os.environ.get("USE_LOCAL_DB", "0") == "1"
+GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID", "")
+GOOGLE_CLIENT_SECRET = os.environ.get("GOOGLE_CLIENT_SECRET", "")
+GOOGLE_REDIRECT_URI = os.environ.get("GOOGLE_REDIRECT_URI", "http://localhost:8001/auth/google/callback")
 
 import skillswap_ledger
 import skillswap_rpc
 import skillswap_daily
+import skillswap_google
 skillswap_ledger.init_db()
 
 LOCK_TTL_SECONDS = 30            # QR6
@@ -82,6 +86,9 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         print(f"[Warning] Redis not connected ({e}). Running with local in-memory fallback.")
         redis = None
+
+    # Wire Google OAuth module
+    skillswap_google.init(redis, http, SUPABASE_URL, SERVICE_KEY)
 
     yield
 
@@ -219,6 +226,11 @@ async def require_admin(user: Caller = Depends(current_user)) -> Caller:
     if user.role != "admin":
         raise HTTPException(403, "Admin access required.")
     return user
+
+
+# Wire Google OAuth router (must be after current_user is defined)
+skillswap_google.set_auth_dependency(current_user)
+app.include_router(skillswap_google.router)
 
 
 # ----------------------------------------------------------------------------

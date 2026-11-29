@@ -12,6 +12,9 @@ import {
   AlertCircle,
   Save,
   Coins,
+  Video,
+  Unlink,
+  Loader2,
 } from "lucide-react";
 import {
   fetchProfile,
@@ -19,6 +22,7 @@ import {
   addProfileSkill,
   deleteProfileSkill,
   UserProfile,
+  getAuthToken,
 } from "@/lib/api";
 
 const PRESET_SKILLS = [
@@ -56,6 +60,10 @@ export default function ProfilePage() {
   const [skillDesc, setSkillDesc] = useState("");
   const [skillFormError, setSkillFormError] = useState<string | null>(null);
 
+  // Google Calendar connection state
+  const [googleStatus, setGoogleStatus] = useState<{ connected: boolean; google_email?: string } | null>(null);
+  const [googleLoading, setGoogleLoading] = useState(false);
+
   const loadProfile = useCallback(async () => {
     try {
       const data = await fetchProfile();
@@ -70,9 +78,60 @@ export default function ProfilePage() {
     }
   }, [router]);
 
+  // Load Google Calendar connection status (mentors only)
+  const loadGoogleStatus = useCallback(async () => {
+    try {
+      const token = getAuthToken() || "";
+      if (!token) return;
+      const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8001"}/auth/google/status`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.ok) {
+        setGoogleStatus(await res.json());
+      }
+    } catch {
+      // non-critical — ignore
+    }
+  }, []);
+
   useEffect(() => {
     loadProfile();
   }, [loadProfile]);
+
+  useEffect(() => {
+    // Check URL params for OAuth callback result
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("google") === "connected") {
+      setStatusMessage({ type: "success", text: "Google Calendar connected successfully." });
+      window.history.replaceState({}, "", "/profile");
+    } else if (params.get("google") === "error") {
+      setStatusMessage({ type: "error", text: "Google OAuth failed — please try again." });
+      window.history.replaceState({}, "", "/profile");
+    }
+    loadGoogleStatus();
+  }, [loadGoogleStatus]);
+
+  const handleGoogleDisconnect = async () => {
+    setGoogleLoading(true);
+    try {
+      const token = getAuthToken() || "";
+      const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8001"}/auth/google/disconnect`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.ok) {
+        setGoogleStatus({ connected: false });
+        setStatusMessage({ type: "success", text: "Google Calendar disconnected." });
+      } else {
+        const err = await res.json().catch(() => ({}));
+        setStatusMessage({ type: "error", text: err.detail || "Failed to disconnect Google." });
+      }
+    } catch {
+      setStatusMessage({ type: "error", text: "Network error — could not disconnect Google." });
+    } finally {
+      setGoogleLoading(false);
+    }
+  };
 
   const handleUpdateProfile = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -431,6 +490,88 @@ export default function ProfilePage() {
           )}
         </div>
       </div>
+
+      {/* Google Calendar / Meet Integration (mentors only) */}
+      {profile?.role === "mentor" && (
+        <div className="bg-white rounded-2xl border border-slate-200/80 shadow-sm p-6 sm:p-8">
+          <div className="flex items-center gap-3 pb-5 border-b border-slate-100">
+            <div className="w-9 h-9 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center">
+              <Video className="w-5 h-5" />
+            </div>
+            <div>
+              <h3 className="font-bold text-slate-900 text-sm">Google Meet Integration</h3>
+              <p className="text-[11px] text-slate-500">
+                Connect your Google account so SkillSwap can auto-generate a Meet link for each booking.
+              </p>
+            </div>
+          </div>
+
+          <div className="mt-5">
+            {googleStatus === null ? (
+              <div className="flex items-center gap-2 text-slate-400 text-sm">
+                <Loader2 className="w-4 h-4 animate-spin" />
+                <span>Checking connection…</span>
+              </div>
+            ) : googleStatus.connected ? (
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="flex items-center gap-3">
+                  <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs font-bold">
+                    <Check className="w-3.5 h-3.5" />
+                    Connected
+                  </span>
+                  <span className="text-sm text-slate-600">{googleStatus.google_email}</span>
+                </div>
+                <button
+                  onClick={handleGoogleDisconnect}
+                  disabled={googleLoading}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-rose-200 text-rose-600 hover:bg-rose-50 text-sm font-semibold transition-colors disabled:opacity-50 cursor-pointer"
+                >
+                  {googleLoading ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Unlink className="w-4 h-4" />
+                  )}
+                  <span>{googleLoading ? "Disconnecting…" : "Disconnect Google"}</span>
+                </button>
+              </div>
+            ) : (
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <p className="text-sm text-slate-500">
+                  Not connected. New bookings will use a manual link until you connect.
+                </p>
+                <button
+                  onClick={async () => {
+                    const token = getAuthToken() || "";
+                    try {
+                      const res = await fetch(
+                        `${process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8001"}/auth/google/authorize`,
+                        { headers: { Authorization: `Bearer ${token}` } }
+                      );
+                      const data = await res.json();
+                      if (data?.authorize_url) {
+                        window.location.href = data.authorize_url;
+                      } else {
+                        setStatusMessage({ type: "error", text: data?.detail || "Failed to start Google OAuth." });
+                      }
+                    } catch {
+                      setStatusMessage({ type: "error", text: "Network error — could not reach backend." });
+                    }
+                  }}
+                  className="inline-flex items-center gap-2 px-5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-sm font-bold shadow-sm transition-colors cursor-pointer"
+                >
+                  <svg className="w-4 h-4" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
+                    <path d="M43.611 20.083H42V20H24v8h11.303C33.654 32.657 29.332 36 24 36c-6.627 0-12-5.373-12-12s5.373-12 12-12c3.059 0 5.842 1.154 7.961 3.039l5.657-5.657C34.046 6.053 29.268 4 24 4 12.955 4 4 12.955 4 24s8.955 20 20 20 20-8.955 20-20c0-1.341-.138-2.65-.389-3.917z" fill="#FFC107"/>
+                    <path d="M6.306 14.691l6.571 4.819C14.655 15.108 19.001 12 24 12c3.059 0 5.842 1.154 7.961 3.039l5.657-5.657C34.046 6.053 29.268 4 24 4 16.318 4 9.656 8.337 6.306 14.691z" fill="#FF3D00"/>
+                    <path d="M24 44c5.166 0 9.86-1.977 13.409-5.192l-6.19-5.238A11.91 11.91 0 0124 36c-5.316 0-9.826-3.317-11.592-8.01l-6.522 5.025C9.505 39.556 16.227 44 24 44z" fill="#4CAF50"/>
+                    <path d="M43.611 20.083H42V20H24v8h11.303a12.04 12.04 0 01-4.087 5.571l.003-.002 6.19 5.238C36.971 39.205 44 34 44 24c0-1.341-.138-2.65-.389-3.917z" fill="#1976D2"/>
+                  </svg>
+                  Connect Google Calendar
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Add Skill Modal */}
       {showAddModal && (

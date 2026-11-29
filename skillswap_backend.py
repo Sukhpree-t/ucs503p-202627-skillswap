@@ -65,9 +65,16 @@ JOIN_EARLY = timedelta(minutes=10)
 ROOM_AFTER_END = timedelta(minutes=15)
 SWEEP_INTERVAL_SECONDS = 30
 
-http: httpx.AsyncClient
-redis: aioredis.Redis
+http: Optional[httpx.AsyncClient] = httpx.AsyncClient(timeout=15)
+redis: Any = None
 _embedder = None
+
+
+def get_http_client() -> httpx.AsyncClient:
+    global http
+    if http is None or http.is_closed:
+        http = httpx.AsyncClient(timeout=15)
+    return http
 
 
 # ----------------------------------------------------------------------------
@@ -146,30 +153,34 @@ def _headers(token: Optional[str], service: bool):
 
 
 async def rpc(fn: str, params: dict, token: Optional[str] = None, service: bool = False):
-    r = await http.post(f"{SUPABASE_URL}/rest/v1/rpc/{fn}", json=params, headers=_headers(token, service))
+    c = get_http_client()
+    r = await c.post(f"{SUPABASE_URL}/rest/v1/rpc/{fn}", json=params, headers=_headers(token, service))
     if r.status_code >= 400:
         raise_from_pg(r)
     return r.json() if r.content else None
 
 
 async def select(table: str, params: dict, token: Optional[str] = None, service: bool = False):
-    r = await http.get(f"{SUPABASE_URL}/rest/v1/{table}", params=params, headers=_headers(token, service))
+    c = get_http_client()
+    r = await c.get(f"{SUPABASE_URL}/rest/v1/{table}", params=params, headers=_headers(token, service))
     if r.status_code >= 400:
         raise_from_pg(r)
     return r.json()
 
 
 async def insert(table: str, row: dict, token: Optional[str] = None, service: bool = False):
+    c = get_http_client()
     h = {**_headers(token, service), "Prefer": "return=representation"}
-    r = await http.post(f"{SUPABASE_URL}/rest/v1/{table}", json=row, headers=h)
+    r = await c.post(f"{SUPABASE_URL}/rest/v1/{table}", json=row, headers=h)
     if r.status_code >= 400:
         raise_from_pg(r)
     return r.json()
 
 
 async def patch(table: str, match: dict, values: dict, token: Optional[str] = None, service: bool = False):
+    c = get_http_client()
     h = {**_headers(token, service), "Prefer": "return=representation"}
-    r = await http.patch(f"{SUPABASE_URL}/rest/v1/{table}", params=match, json=values, headers=h)
+    r = await c.patch(f"{SUPABASE_URL}/rest/v1/{table}", params=match, json=values, headers=h)
     if r.status_code >= 400:
         raise_from_pg(r)
     return r.json()
@@ -209,7 +220,7 @@ async def current_user(authorization: str = Header(default="")) -> Caller:
 
     # 2. Fallback to Supabase Auth if remote is configured
     if "localhost" not in SUPABASE_URL:
-        r = await http.get(f"{SUPABASE_URL}/auth/v1/user", headers={"apikey": ANON_KEY, "Authorization": f"Bearer {token}"})
+        r = await get_http_client().get(f"{SUPABASE_URL}/auth/v1/user", headers={"apikey": ANON_KEY, "Authorization": f"Bearer {token}"})
         if r.status_code != 200:
             raise HTTPException(401, "Invalid or expired session")
         u = r.json()
@@ -774,13 +785,135 @@ async def get_booking_details(booking_id: str, user: Caller = Depends(current_us
     # Gated access: return meeting_url only to participants during window (or mentor anytime)
     visible_url = b.get("meeting_url") if (window_open or is_mentor) else None
 
+    # Fetch reviews and partner details
+    partner_id = b["learner_id"] if is_mentor else b["mentor_id"]
+    partner = b.get("learner") if is_mentor else b.get("mentor")
+    if not partner:
+        partner = {"id": partner_id, "full_name": "Peer User", "campus_email": ""}
+
+    revs = await select("reviews", {"booking_id": f"eq.{booking_id}"}, service=True) or []
+    my_review = None
+    partner_review = None
+    for r in revs:
+        if r.get("reviewer_id") == user.id:
+            my_review = r
+        elif r.get("reviewer_id") == partner_id:
+            partner_review = r
+
     return {
         **b,
         "is_mentor": is_mentor,
+        "partner": partner,
         "window_open": window_open,
         "window_status": window_status,
         "meeting_url": visible_url,
+        "my_review": my_review,
+        "partner_review": partner_review,
     }
+
+
+@app.get("/sessions")
+@app.get("/api/v1/sessions")
+async def list_user_sessions(user: Caller = Depends(current_user)):
+    bookings = await select(
+        "bookings",
+        {
+            "or": f"(learner_id.eq.{user.id},mentor_id.eq.{user.id})",
+            "select": "*,mentor:profiles!bookings_mentor_id_fkey(id,full_name,campus_email,avatar_url),learner:profiles!bookings_learner_id_fkey(id,full_name,campus_email,avatar_url)",
+            "order": "scheduled_start.desc",
+        },
+        service=True,
+    )
+    if not bookings:
+        return []
+
+    booking_ids = [b["id"] for b in bookings]
+    revs = []
+    if booking_ids:
+        b_ids_param = ",".join(booking_ids)
+        revs = await select("reviews", {"booking_id": f"in.({b_ids_param})"}, service=True) or []
+
+    reviews_map = {}
+    for r in revs:
+        reviews_map[(r["booking_id"], r["reviewer_id"])] = r
+
+    now = datetime.now(timezone.utc)
+    res = []
+    for b in bookings:
+        is_mentor = (user.id == b["mentor_id"])
+        partner_id = b["learner_id"] if is_mentor else b["mentor_id"]
+        partner = b.get("learner") if is_mentor else b.get("mentor")
+        if not partner:
+            partner = {"id": partner_id, "full_name": "Peer User", "campus_email": ""}
+
+        start = datetime.fromisoformat(b["scheduled_start"].replace("Z", "+00:00"))
+        end = datetime.fromisoformat(b["scheduled_end"].replace("Z", "+00:00"))
+        window_open = (now >= start - JOIN_EARLY) and (now <= end + ROOM_AFTER_END)
+
+        if now < start - JOIN_EARLY:
+            window_status = "upcoming"
+        elif now > end + ROOM_AFTER_END:
+            window_status = "ended"
+        else:
+            window_status = "active"
+
+        visible_url = b.get("meeting_url") if (window_open or is_mentor) else None
+
+        res.append({
+            **b,
+            "is_mentor": is_mentor,
+            "partner": partner,
+            "window_open": window_open,
+            "window_status": window_status,
+            "meeting_url": visible_url,
+            "my_review": reviews_map.get((b["id"], user.id)),
+            "partner_review": reviews_map.get((b["id"], partner_id)),
+        })
+    return res
+
+
+class ReviewRequest(BaseModel):
+    rating: int = Field(..., ge=1, le=5)
+    punctuality: Optional[int] = Field(None, ge=1, le=5)
+    comment: Optional[str] = ""
+
+
+@app.post("/sessions/{booking_id}/review")
+@app.post("/api/v1/sessions/{booking_id}/review")
+async def create_session_review(booking_id: str, body: ReviewRequest, user: Caller = Depends(current_user)):
+    b = await get_booking_for(user, booking_id)
+    is_learner = (user.id == b["learner_id"])
+    is_mentor = (user.id == b["mentor_id"])
+    if not (is_learner or is_mentor):
+        raise HTTPException(403, "Not a participant in this booking")
+
+    reviewer_role = "learner" if is_learner else "mentor"
+    reviewee_id = b["mentor_id"] if is_learner else b["learner_id"]
+
+    existing = await select("reviews", {
+        "booking_id": f"eq.{booking_id}",
+        "reviewer_id": f"eq.{user.id}"
+    }, service=True)
+
+    review_data = {
+        "booking_id": booking_id,
+        "reviewer_id": user.id,
+        "reviewee_id": reviewee_id,
+        "reviewer_role": reviewer_role,
+        "rating": body.rating,
+        "punctuality": body.punctuality,
+        "comment": body.comment or "",
+    }
+
+    if existing:
+        res = await patch("reviews", {
+            "booking_id": f"eq.{booking_id}",
+            "reviewer_id": f"eq.{user.id}"
+        }, review_data, service=True)
+        return {"status": "updated", "review": res[0] if isinstance(res, list) and res else res}
+    else:
+        res = await insert("reviews", review_data, service=True)
+        return {"status": "created", "review": res[0] if isinstance(res, list) and res else res}
 
 
 @app.post("/sessions/{booking_id}/join")

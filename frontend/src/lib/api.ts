@@ -392,8 +392,66 @@ export interface SessionDetailsResponse {
   is_mentor: boolean;
   window_open: boolean;
   window_status: "upcoming" | "active" | "ended";
-  mentor?: { id: string; full_name: string; campus_email: string };
-  learner?: { id: string; full_name: string; campus_email: string };
+  mentor?: { id: string; full_name: string; campus_email: string; avatar_url?: string };
+  learner?: { id: string; full_name: string; campus_email: string; avatar_url?: string };
+  partner?: { id: string; full_name: string; campus_email: string; avatar_url?: string };
+  my_review?: SessionReview;
+  partner_review?: SessionReview;
+}
+
+export interface SessionReview {
+  id: string;
+  booking_id: string;
+  reviewer_id: string;
+  reviewee_id: string;
+  reviewer_role: "learner" | "mentor";
+  rating: number;
+  punctuality?: number;
+  comment?: string;
+  created_at: string;
+}
+
+export interface UserSessionItem {
+  id: string;
+  slot_id: string;
+  learner_id: string;
+  mentor_id: string;
+  skill_id?: string;
+  objectives?: string;
+  cost_credits: number;
+  scheduled_start: string;
+  scheduled_end: string;
+  status: "confirmed" | "completed" | "cancelled" | "refunded" | "disputed" | "in_progress";
+  escrow_status: "held" | "released" | "refunded" | "disputed";
+  meeting_url?: string;
+  meeting_provider?: string;
+  calendar_event_id?: string;
+  is_mentor: boolean;
+  partner?: {
+    id: string;
+    full_name: string;
+    campus_email: string;
+    avatar_url?: string;
+    department?: string;
+  };
+  window_open: boolean;
+  window_status: "upcoming" | "active" | "ended";
+  my_review?: SessionReview;
+  partner_review?: SessionReview;
+}
+
+export async function fetchUserSessions(): Promise<UserSessionItem[]> {
+  return apiRequest<UserSessionItem[]>("/api/v1/sessions");
+}
+
+export async function submitSessionReview(
+  bookingId: string,
+  review: { rating: number; punctuality?: number; comment?: string }
+): Promise<{ status: string; review: SessionReview }> {
+  return apiRequest<{ status: string; review: SessionReview }>(`/api/v1/sessions/${bookingId}/review`, {
+    method: "POST",
+    body: JSON.stringify(review),
+  });
 }
 
 export async function fetchSessionDetails(bookingId: string): Promise<SessionDetailsResponse> {

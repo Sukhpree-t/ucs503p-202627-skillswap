@@ -143,3 +143,30 @@ def test_unauthorized_access():
     """Protected endpoints reject requests without valid Bearer tokens."""
     res = client.get("/wallet/me")
     assert res.status_code == 401
+
+
+def test_sessions_list_endpoint():
+    """Sessions endpoint returns active and past sessions for authenticated user."""
+    login_res = client.post("/auth/campus-sso", json={"email": "session.user@thapar.edu", "full_name": "Session Tester"})
+    token = login_res.json()["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    res = client.get("/api/v1/sessions", headers=headers)
+    assert res.status_code == 200
+    assert isinstance(res.json(), list)
+
+
+def test_review_validation():
+    """Review endpoint validates rating boundaries (1 to 5)."""
+    login_res = client.post("/auth/campus-sso", json={"email": "reviewer@thapar.edu", "full_name": "Reviewer Tester"})
+    token = login_res.json()["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # Rating > 5 rejected
+    res = client.post("/api/v1/sessions/00000000-0000-0000-0000-000000000000/review", json={"rating": 6}, headers=headers)
+    assert res.status_code == 422
+
+    # Rating < 1 rejected
+    res2 = client.post("/api/v1/sessions/00000000-0000-0000-0000-000000000000/review", json={"rating": 0}, headers=headers)
+    assert res2.status_code == 422
+

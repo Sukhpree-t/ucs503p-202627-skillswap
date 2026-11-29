@@ -551,7 +551,7 @@ async def search(body: SearchIn, user: Caller = Depends(current_user)):
         results = await rpc("match_mentors", {
             "query_embedding": vec, "max_rate": body.max_rate,
             "min_rating": body.min_rating, "match_count": body.limit,
-        }, token=user.token)
+        }, service=True)
         return {"results": results, "suggest_broader": len(results) == 0}
 
 
@@ -632,7 +632,7 @@ async def book(
             "p_slot_id": body.slot_id,
             "p_objectives": body.objectives or "Peer mentoring session",
             "p_learner_id": user.id
-        }, token=user.token)
+        }, service=True)
         try:
             with skillswap_ledger.get_connection() as conn:
                 conn.execute("UPDATE availability_slots SET status = 'booked' WHERE id = ?", (body.slot_id,))
@@ -902,7 +902,7 @@ class DisputeIn(BaseModel):
 @app.post("/bookings/{booking_id}/dispute", status_code=201)
 async def raise_dispute(booking_id: str, body: DisputeIn, user: Caller = Depends(current_user)):
     dispute_id = await rpc("raise_dispute", {"p_booking_id": booking_id, "p_reason": body.reason,
-                                             "p_details": body.details}, token=user.token)
+                                             "p_details": body.details}, service=True)
     return {"dispute_id": dispute_id, "status": "open"}
 
 
@@ -944,7 +944,7 @@ async def admin_resolve(dispute_id: str, body: ResolveIn, admin: Caller = Depend
     await rpc("resolve_dispute", {
         "p_dispute_id": dispute_id, "p_outcome": body.outcome, "p_learner_share": body.learner_share,
         "p_notes": body.notes, "p_strike_mentor": body.strike_mentor,
-    }, token=admin.token)
+    }, service=True)
     await rpc("audit_ledger", {"p_auto": True}, service=True)
     return {"status": "resolved"}
 
@@ -965,7 +965,7 @@ async def admin_request_info(dispute_id: str, body: MoreInfoIn, admin: Caller = 
 
 @app.post("/admin/audit")
 async def admin_audit(admin: Caller = Depends(require_admin)):
-    return await rpc("audit_ledger", {"p_auto": False}, token=admin.token)
+    return await rpc("audit_ledger", {"p_auto": False}, service=True)
 
 
 @app.get("/admin/audits")

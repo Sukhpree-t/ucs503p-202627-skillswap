@@ -268,6 +268,21 @@ create table public.session_messages (
 );
 
 -- ---------------------------------------------------------------------
+-- US-24: COLLABORATION RESOURCES
+-- ---------------------------------------------------------------------
+create table if not exists public.session_resources (
+  id          uuid primary key default gen_random_uuid(),
+  booking_id  uuid not null references public.bookings(id) on delete cascade,
+  added_by    uuid not null references public.profiles(id),
+  tool        text not null,
+  title       text not null,
+  url         text not null,
+  created_at  timestamptz not null default now()
+);
+
+create index if not exists session_resources_booking_idx on public.session_resources (booking_id, created_at);
+
+-- ---------------------------------------------------------------------
 -- 5. REVIEWS, STRIKES, BADGES
 -- ---------------------------------------------------------------------
 create table public.reviews (
@@ -768,6 +783,7 @@ alter table session_rooms       enable row level security;
 alter table session_tokens      enable row level security;
 alter table session_events      enable row level security;
 alter table session_messages    enable row level security;
+alter table session_resources   enable row level security;
 alter table reviews             enable row level security;
 alter table strikes             enable row level security;
 alter table badges              enable row level security;
@@ -822,6 +838,11 @@ create policy msgs_read on session_messages for select to authenticated using (
   is_admin() or exists (select 1 from bookings b where b.id = booking_id and auth.uid() in (b.learner_id, b.mentor_id)));
 create policy msgs_insert on session_messages for insert to authenticated with check (
   sender_id = auth.uid() and exists (select 1 from bookings b where b.id = booking_id and auth.uid() in (b.learner_id, b.mentor_id)));
+-- session_resources: no direct client writes (service role only); participants of the booking may SELECT
+create policy resources_read on session_resources for select to authenticated using (
+  exists (select 1 from bookings b where b.id = booking_id and auth.uid() in (b.learner_id, b.mentor_id))
+  or is_admin()
+);
 -- session_tokens: no client policy (service role only)
 
 -- reviews: public read; reviewer must be a participant of a completed booking

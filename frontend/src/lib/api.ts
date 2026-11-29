@@ -468,3 +468,29 @@ export async function setManualMeetLink(
   });
 }
 
+// US-24: Collaboration resources
+export interface SessionResource {
+  id: string;
+  booking_id: string;
+  added_by: string;
+  tool: string;
+  title: string;
+  url: string;
+  created_at: string;
+  added_by_profile?: { id: string; full_name: string };
+}
+
+export async function fetchSessionResources(bookingId: string): Promise<SessionResource[]> {
+  return apiRequest<SessionResource[]>(`/api/v1/sessions/${bookingId}/resources`);
+}
+
+export async function addSessionResource(
+  bookingId: string,
+  url: string,
+  title: string
+): Promise<SessionResource> {
+  return apiRequest<SessionResource>(`/api/v1/sessions/${bookingId}/resources`, {
+    method: "POST",
+    body: JSON.stringify({ url, title }),
+  });
+}

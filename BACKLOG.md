@@ -36,7 +36,7 @@ A credit-based peer skill exchange platform built with Next.js 14 App Router, Fa
 | **US-12** | Booking & Escrow | Receive calendar invite and reminder | Med | 3 | Sprint 7 | todo |
 | **US-13** | Booking & Escrow | Receive booking alert | High | 2 | Sprint 3 | **done** |
 | **US-14** | Live Session | Join a video session (Daily.co) | High | 8 | Sprint 4 | **done** |
-| **US-15** | Live Session | Use code editor and whiteboard | Med | 5 | Sprint 7 | todo |
+| **US-15** | Live Session | Use code editor and whiteboard | Med | 5 | Sprint 7 | **replaced by US-24** |
 | **US-16** | Settlement & Reviews | Get credits after a session | High | 5 | Sprint 4 | **done** |
 | **US-17** | Settlement & Reviews | Auto-refund on no-show | High | 5 | Sprint 5 | todo |
 | **US-18** | Settlement & Reviews | Rate and review the other person | Med | 3 | Sprint 5 | todo |
@@ -44,3 +44,4 @@ A credit-based peer skill exchange platform built with Next.js 14 App Router, Fa
 | **US-20** | Disputes & Admin | Arbitrate disputes | High | 5 | Sprint 6 | todo |
 | **US-21** | Disputes & Admin | Audit the credit ledger | Med | 3 | Sprint 6 | todo |
 | **US-22** | Reputation | Earn reputation badges | Low | 3 | Sprint 7 | todo |
+| **US-24** | Live Session | Share collaboration links in a session | Med | 3 | Sprint 4 | **done** |

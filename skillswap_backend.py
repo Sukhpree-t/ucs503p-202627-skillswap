@@ -30,6 +30,7 @@ import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Optional
+from urllib.parse import urlparse
 
 import httpx
 import jwt  # PyJWT
@@ -65,6 +66,57 @@ JOIN_EARLY = timedelta(minutes=10)
 ROOM_AFTER_END = timedelta(minutes=15)
 SWEEP_INTERVAL_SECONDS = 30
 
+# ---------------------------------------------------------------------------
+# US-24: Collaboration link allowlist
+# ---------------------------------------------------------------------------
+RESOURCE_ALLOWLIST: dict[str, str] = {
+    "colab.research.google.com": "Google Colab",
+    "docs.google.com": "Google Docs",
+    "drive.google.com": "Google Drive",
+    "figma.com": "Figma",
+    "miro.com": "Miro",
+    "canva.com": "Canva",
+    "excalidraw.com": "Excalidraw",
+    "tldraw.com": "tldraw",
+    "kaggle.com": "Kaggle",
+    "github.com": "GitHub",
+    "replit.com": "Replit",
+    "codesandbox.io": "CodeSandbox",
+    "stackblitz.com": "StackBlitz",
+    "codepen.io": "CodePen",
+    "notion.so": "Notion",
+    "notion.site": "Notion",
+    "overleaf.com": "Overleaf",
+    "app.diagrams.net": "draw.io",
+    "hackmd.io": "HackMD",
+    "deepnote.com": "Deepnote",
+}
+
+RESOURCE_LINK_CAP = 10
+
+
+def validate_resource_url(url: str) -> tuple[str, str]:
+    """Return (tool_name, url) or raise HTTPException 400."""
+    low = url.lower().lstrip()
+    if low.startswith("javascript:") or low.startswith("data:"):
+        raise HTTPException(400, "URL scheme not allowed (javascript: / data: rejected)")
+    parsed = urlparse(url)
+    if parsed.scheme != "https":
+        raise HTTPException(400, "Only HTTPS links are allowed")
+    if parsed.username or parsed.password:
+        raise HTTPException(400, "URLs with embedded credentials are not allowed")
+    host = (parsed.hostname or "").lower()
+    if not host:
+        raise HTTPException(400, "URL must have a valid hostname")
+    for allowed, tool_name in RESOURCE_ALLOWLIST.items():
+        if host == allowed or host.endswith("." + allowed):
+            return tool_name, url
+    raise HTTPException(
+        400,
+        f"Host '{host}' is not in the allowed collaboration tools list. "
+        "Allowed: Google Docs, Figma, GitHub, Notion, Excalidraw, and others.",
+    )
+
 http: Optional[httpx.AsyncClient] = httpx.AsyncClient(timeout=15)
 redis: Any = None
 _embedder = None
@@ -72,8 +124,13 @@ _embedder = None
 
 def get_http_client() -> httpx.AsyncClient:
     global http
-    if http is None or http.is_closed:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    if http is None or http.is_closed or getattr(http, "_loop_ref", None) != loop:
         http = httpx.AsyncClient(timeout=15)
+        setattr(http, "_loop_ref", loop)
     return http
 
 
@@ -914,6 +971,59 @@ async def create_session_review(booking_id: str, body: ReviewRequest, user: Call
     else:
         res = await insert("reviews", review_data, service=True)
         return {"status": "created", "review": res[0] if isinstance(res, list) and res else res}
+
+
+# ---------------------------------------------------------------------------
+# US-24: Collaboration resources endpoints
+# ---------------------------------------------------------------------------
+
+class ResourceRequest(BaseModel):
+    url: str
+    title: str
+
+
+@app.post("/api/v1/sessions/{booking_id}/resources", status_code=201)
+async def add_session_resource(
+    booking_id: str, body: ResourceRequest, user: Caller = Depends(current_user)
+):
+    b = await get_booking_for(user, booking_id)
+    if b["status"] in ("completed", "refunded", "cancelled"):
+        raise HTTPException(409, "Cannot add links to a settled or closed session")
+    tool, url = validate_resource_url(body.url.strip())
+    existing = await select(
+        "session_resources",
+        {"booking_id": f"eq.{booking_id}", "select": "id"},
+        service=True,
+    )
+    if len(existing or []) >= RESOURCE_LINK_CAP:
+        raise HTTPException(409, f"Maximum {RESOURCE_LINK_CAP} collaboration links per session reached")
+    row = await insert(
+        "session_resources",
+        {
+            "booking_id": booking_id,
+            "added_by": user.id,
+            "tool": tool,
+            "title": body.title.strip()[:200] or tool,
+            "url": url,
+        },
+        service=True,
+    )
+    return row[0] if isinstance(row, list) else row
+
+
+@app.get("/api/v1/sessions/{booking_id}/resources")
+async def get_session_resources(booking_id: str, user: Caller = Depends(current_user)):
+    await get_booking_for(user, booking_id)  # validates participant
+    rows = await select(
+        "session_resources",
+        {
+            "booking_id": f"eq.{booking_id}",
+            "select": "*,added_by_profile:profiles!session_resources_added_by_fkey(id,full_name)",
+            "order": "created_at.asc",
+        },
+        service=True,
+    )
+    return rows or []
 
 
 @app.post("/sessions/{booking_id}/join")

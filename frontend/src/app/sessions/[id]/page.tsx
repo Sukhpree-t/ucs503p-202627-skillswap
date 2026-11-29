@@ -19,6 +19,9 @@ import {
   Star,
   CheckCircle2,
   MessageSquare,
+  Link2,
+  Plus,
+  Globe,
 } from "lucide-react";
 import Link from "next/link";
 import {
@@ -29,6 +32,9 @@ import {
   setManualMeetLink,
   joinVideoSession,
   submitSessionReview,
+  fetchSessionResources,
+  addSessionResource,
+  SessionResource,
 } from "@/lib/api";
 
 export default function SessionRoomPage() {
@@ -60,6 +66,13 @@ export default function SessionRoomPage() {
   const [submittingReview, setSubmittingReview] = useState<boolean>(false);
   const [reviewSavedMessage, setReviewSavedMessage] = useState<string | null>(null);
 
+  // US-24: Shared workspace resources
+  const [resources, setResources] = useState<SessionResource[]>([]);
+  const [newUrl, setNewUrl] = useState("");
+  const [newTitle, setNewTitle] = useState("");
+  const [addingResource, setAddingResource] = useState(false);
+  const [resourceError, setResourceError] = useState<string | null>(null);
+
   const loadSession = useCallback(async () => {
     if (!bookingId) return;
     try {
@@ -71,6 +84,13 @@ export default function SessionRoomPage() {
         if (data.my_review.punctuality) setPunctuality(data.my_review.punctuality);
       }
       setError(null);
+      // Load collaboration resources
+      try {
+        const res = await fetchSessionResources(bookingId);
+        setResources(res);
+      } catch {
+        // non-fatal — table may not be migrated yet
+      }
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Failed to load session details.");
     } finally {
@@ -166,6 +186,22 @@ export default function SessionRoomPage() {
       alert(err instanceof Error ? err.message : "Failed to submit review.");
     } finally {
       setSubmittingReview(false);
+    }
+  };
+
+  const handleAddResource = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAddingResource(true);
+    setResourceError(null);
+    try {
+      const resource = await addSessionResource(bookingId, newUrl.trim(), newTitle.trim() || newUrl.trim());
+      setResources((prev) => [...prev, resource]);
+      setNewUrl("");
+      setNewTitle("");
+    } catch (err: unknown) {
+      setResourceError(err instanceof Error ? err.message : "Failed to add link.");
+    } finally {
+      setAddingResource(false);
     }
   };
 
@@ -426,6 +462,115 @@ export default function SessionRoomPage() {
               </div>
             )}
           </div>
+        </div>
+
+        {/* US-24: Shared Workspace Card */}
+        <div className="bg-slate-900/90 border border-slate-800 rounded-3xl p-6 sm:p-8 shadow-xl space-y-5">
+          <div className="flex items-center gap-2 pb-4 border-b border-slate-800">
+            <Link2 className="w-5 h-5 text-indigo-400" />
+            <h3 className="text-lg font-bold text-white">Shared Workspace</h3>
+          </div>
+
+          {/* Quick-start buttons */}
+          <div>
+            <p className="text-xs text-slate-400 mb-3">Start a new document and share the link below:</p>
+            <div className="flex flex-wrap gap-2">
+              {[
+                { label: "Google Colab", href: "https://colab.new" },
+                { label: "Google Docs", href: "https://docs.new" },
+                { label: "Excalidraw", href: "https://excalidraw.com" },
+                { label: "FigJam", href: "https://www.figma.com/figjam/" },
+                { label: "Canva", href: "https://www.canva.com/design/new" },
+              ].map(({ label, href }) => (
+                <a
+                  key={label}
+                  href={href}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 text-xs font-medium px-3 py-1.5 rounded-lg bg-indigo-500/10 text-indigo-300 border border-indigo-500/30 hover:bg-indigo-500/20 transition-colors"
+                >
+                  <Globe className="w-3.5 h-3.5" />
+                  {label}
+                </a>
+              ))}
+            </div>
+          </div>
+
+          {/* Paste-a-link form */}
+          <form onSubmit={handleAddResource} className="space-y-3">
+            <div className="grid grid-cols-1 sm:grid-cols-[1fr_auto] gap-2">
+              <input
+                type="url"
+                placeholder="Paste a collaboration link (https://…)"
+                value={newUrl}
+                onChange={(e) => setNewUrl(e.target.value)}
+                required
+                className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-sm text-slate-200 placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+              <input
+                type="text"
+                placeholder="Label (optional)"
+                value={newTitle}
+                onChange={(e) => setNewTitle(e.target.value)}
+                maxLength={200}
+                className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-sm text-slate-200 placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+            </div>
+            {resourceError && (
+              <p className="text-xs text-rose-400 flex items-start gap-1">
+                <AlertCircle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+                {resourceError}
+              </p>
+            )}
+            <button
+              type="submit"
+              disabled={addingResource || !newUrl.trim()}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-sm font-semibold text-white transition-colors"
+            >
+              {addingResource ? <Loader2 className="w-4 h-4 animate-spin" /> : <Plus className="w-4 h-4" />}
+              Add Link
+            </button>
+          </form>
+
+          {/* Privacy note */}
+          <p className="text-xs text-amber-400/80 bg-amber-500/10 border border-amber-500/20 rounded-xl px-3 py-2">
+            💡 Set the document to &quot;anyone with the link can edit&quot; and turn off sharing when the session ends.
+          </p>
+
+          {/* Added links list */}
+          {resources.length > 0 ? (
+            <ul className="space-y-2">
+              {resources.map((r) => (
+                <li
+                  key={r.id}
+                  className="flex items-center justify-between gap-3 bg-slate-800/60 border border-slate-700/50 rounded-xl px-4 py-3"
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-xs font-semibold px-2 py-0.5 rounded-md bg-indigo-500/15 text-indigo-300 border border-indigo-500/25">
+                        {r.tool}
+                      </span>
+                      <span className="text-sm font-medium text-slate-200 truncate">{r.title}</span>
+                    </div>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Added by {r.added_by_profile?.full_name ?? "participant"} •{" "}
+                      {new Date(r.created_at).toLocaleString()}
+                    </p>
+                  </div>
+                  <a
+                    href={r.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="shrink-0 inline-flex items-center gap-1 text-xs font-semibold text-indigo-400 hover:text-indigo-300 transition-colors"
+                  >
+                    Open <ExternalLink className="w-3.5 h-3.5" />
+                  </a>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="text-xs text-slate-500 text-center py-2">No collaboration links added yet.</p>
+          )}
         </div>
 
         {/* User Rating & Review Card */}

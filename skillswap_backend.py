@@ -412,6 +412,149 @@ async def logout():
 
 
 # ----------------------------------------------------------------------------
+# Google Sign-In (US-login-google) — works in production, any email domain
+# ----------------------------------------------------------------------------
+_GOOGLE_LOGIN_SCOPES = "openid email profile"
+_GOOGLE_LOGIN_REDIRECT = os.environ.get(
+    "GOOGLE_LOGIN_REDIRECT_URI",
+    "http://localhost:8001/auth/google/login/callback",
+)
+_GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
+_GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
+_GOOGLE_USERINFO_URL = "https://www.googleapis.com/oauth2/v3/userinfo"
+
+
+@app.get("/auth/google/login")
+async def google_login_start():
+    """Redirect browser to Google OAuth consent screen for sign-in."""
+    import urllib.parse, secrets as _secrets
+    state = _secrets.token_urlsafe(24)
+    # Store state in Redis if available (10 min TTL); ignore if unavailable
+    if redis:
+        await redis.set(f"glogin:state:{state}", "1", ex=600)
+    params = {
+        "client_id": GOOGLE_CLIENT_ID,
+        "redirect_uri": _GOOGLE_LOGIN_REDIRECT,
+        "response_type": "code",
+        "scope": _GOOGLE_LOGIN_SCOPES,
+        "state": state,
+        "access_type": "online",
+        "prompt": "select_account",
+    }
+    url = _GOOGLE_AUTH_URL + "?" + urllib.parse.urlencode(params)
+    from fastapi.responses import RedirectResponse as _RR
+    return _RR(url)
+
+
+@app.get("/auth/google/login/callback")
+async def google_login_callback(code: str = Query(...), state: str = Query(...)):
+    """Exchange code for tokens, upsert user, return JWT via redirect."""
+    from fastapi.responses import RedirectResponse as _RR
+    import urllib.parse
+
+    # State validation (best-effort — skip if Redis unavailable)
+    if redis:
+        ok = await redis.delete(f"glogin:state:{state}")
+        if not ok:
+            return _RR(f"{FRONTEND_ORIGIN}/login?error=invalid_state")
+
+    # Exchange code for tokens
+    token_resp = await http.post(
+        _GOOGLE_TOKEN_URL,
+        data={
+            "code": code,
+            "client_id": GOOGLE_CLIENT_ID,
+            "client_secret": GOOGLE_CLIENT_SECRET,
+            "redirect_uri": _GOOGLE_LOGIN_REDIRECT,
+            "grant_type": "authorization_code",
+        },
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    if token_resp.status_code != 200:
+        print(f"[Google Login] Token exchange failed: {token_resp.text}")
+        return _RR(f"{FRONTEND_ORIGIN}/login?error=token_exchange")
+
+    tokens = token_resp.json()
+    access_token = tokens.get("access_token", "")
+
+    # Fetch user info from Google
+    info_resp = await http.get(
+        _GOOGLE_USERINFO_URL,
+        headers={"Authorization": f"Bearer {access_token}"},
+    )
+    if info_resp.status_code != 200:
+        return _RR(f"{FRONTEND_ORIGIN}/login?error=userinfo")
+
+    ginfo = info_resp.json()
+    google_email: str = ginfo.get("email", "").lower().strip()
+    google_name: str = ginfo.get("name") or ginfo.get("given_name") or google_email.split("@")[0].title()
+    picture: str = ginfo.get("picture", "")
+
+    if not google_email:
+        return _RR(f"{FRONTEND_ORIGIN}/login?error=no_email")
+
+    # Upsert user: use google_email as campus_email, register or login
+    try:
+        user_data = skillswap_ledger.register_or_login_campus_user(
+            campus_email=google_email,
+            full_name=google_name,
+            department="Computer Science & Engineering",
+            study_year=3,
+        )
+    except skillswap_ledger.AccountSuspendedError as se:
+        return _RR(f"{FRONTEND_ORIGIN}/login?error=suspended")
+    except Exception as e:
+        print(f"[Google Login] Ledger error: {e}")
+        return _RR(f"{FRONTEND_ORIGIN}/login?error=server")
+
+    # Update avatar from Google picture if not already set
+    if picture:
+        try:
+            await patch("profiles", {"id": f"eq.{user_data['id']}"}, {"avatar_url": picture}, service=True)
+            user_data["avatar_url"] = picture
+        except Exception:
+            pass
+
+    # Ensure Supabase profile + account exist
+    try:
+        supa_prof = await select("profiles", {"id": f"eq.{user_data['id']}"}, service=True)
+        if not supa_prof:
+            await insert("profiles", {
+                "id": user_data["id"],
+                "campus_email": user_data["campus_email"],
+                "full_name": user_data["full_name"],
+                "department": user_data.get("department") or "Computer Science & Engineering",
+                "study_year": user_data.get("study_year") or 3,
+                "role": user_data.get("role") or "peer",
+                "status": user_data.get("status") or "active",
+                "avatar_url": picture or None,
+            }, service=True)
+        supa_acc = await select("accounts", {"owner_id": f"eq.{user_data['id']}", "kind": "eq.user"}, service=True)
+        if not supa_acc:
+            await insert("accounts", {"owner_id": user_data["id"], "kind": "user", "balance": 3}, service=True)
+    except Exception as se:
+        print(f"[Warning] Google login profile sync failed: {se}")
+
+    # Mint JWT (7 days)
+    payload = {
+        "sub": user_data["id"],
+        "email": user_data["campus_email"],
+        "full_name": user_data["full_name"],
+        "role": user_data.get("role", "peer"),
+        "exp": datetime.now(timezone.utc) + timedelta(days=7),
+    }
+    token = jwt.encode(payload, JWT_SECRET, algorithm="HS256")
+
+    # Redirect to frontend callback with token + user encoded
+    import json as _json
+    user_b64 = __import__("base64").urlsafe_b64encode(
+        _json.dumps(user_data).encode()
+    ).decode().rstrip("=")
+    redirect_url = f"{FRONTEND_ORIGIN}/auth/callback?token={urllib.parse.quote(token)}&user={user_b64}"
+    return _RR(redirect_url, status_code=302)
+
+
+# ----------------------------------------------------------------------------
 # SPRINT 1: US-02 Manage Skill Profile
 # ----------------------------------------------------------------------------
 class ProfileUpdateIn(BaseModel):
@@ -533,11 +676,35 @@ class SlotCreateIn(BaseModel):
 
 @app.get("/slots/mine")
 async def get_my_slots(user: Caller = Depends(current_user)):
-    return skillswap_ledger.get_mentor_slots(user.id)
+    if USE_LOCAL_DB:
+        return skillswap_ledger.get_mentor_slots(user.id)
+    return await select("availability_slots", {
+        "mentor_id": f"eq.{user.id}",
+        "order": "start_time.desc",
+        "select": "*",
+    }, service=True)
 
 
 @app.post("/slots")
 async def create_availability_slot_endpoint(body: SlotCreateIn, user: Caller = Depends(current_user)):
+    if not USE_LOCAL_DB:
+        # Ensure mentor profile exists in SQLite so ledger checks don't fail
+        try:
+            conn = skillswap_ledger.get_connection()
+            with conn:
+                p = conn.execute("SELECT id FROM profiles WHERE id = ?", (user.id,)).fetchone()
+                if not p:
+                    profs = await select("profiles", {"id": f"eq.{user.id}", "select": "*"}, service=True)
+                    if profs:
+                        pr = profs[0]
+                        conn.execute(
+                            "INSERT OR IGNORE INTO profiles (id, full_name, avatar_url, department, study_year, bio, status) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                            (pr["id"], pr.get("full_name") or "Mentor", pr.get("avatar_url"), pr.get("department"), pr.get("study_year"), pr.get("bio"), pr.get("status") or "active"),
+                        )
+            conn.close()
+        except Exception as e:
+            print(f"[Warning] Failed to ensure local profile for slot creation: {e}")
+
     try:
         slot = skillswap_ledger.create_availability_slot(
             mentor_id=user.id,
@@ -546,18 +713,19 @@ async def create_availability_slot_endpoint(body: SlotCreateIn, user: Caller = D
             rate_credits=body.rate_credits,
             skill_id=body.skill_id,
         )
-        try:
-            await insert("availability_slots", {
-                "id": slot["id"],
-                "mentor_id": slot["mentor_id"],
-                "skill_id": None,
-                "start_time": slot["start_time"],
-                "end_time": slot["end_time"],
-                "rate_credits": slot["rate_credits"],
-                "status": slot.get("status", "open"),
-            }, service=True)
-        except Exception as se:
-            print(f"[Warning] Failed to sync slot to Supabase: {se}")
+        if not USE_LOCAL_DB:
+            try:
+                await insert("availability_slots", {
+                    "id": slot["id"],
+                    "mentor_id": slot["mentor_id"],
+                    "skill_id": None,
+                    "start_time": slot["start_time"],
+                    "end_time": slot["end_time"],
+                    "rate_credits": slot["rate_credits"],
+                    "status": slot.get("status", "open"),
+                }, service=True)
+            except Exception as se:
+                print(f"[Warning] Failed to sync slot to Supabase: {se}")
         return slot
     except ValueError as ve:
         raise HTTPException(400, str(ve))
@@ -569,10 +737,11 @@ async def create_availability_slot_endpoint(body: SlotCreateIn, user: Caller = D
 async def cancel_slot_endpoint(slot_id: str, user: Caller = Depends(current_user)):
     try:
         slot = skillswap_ledger.cancel_availability_slot(user.id, slot_id)
-        try:
-            await patch("availability_slots", {"id": f"eq.{slot_id}"}, {"status": "cancelled"}, service=True)
-        except Exception as se:
-            print(f"[Warning] Failed to sync slot cancellation to Supabase: {se}")
+        if not USE_LOCAL_DB:
+            try:
+                await patch("availability_slots", {"id": f"eq.{slot_id}"}, {"status": "cancelled"}, service=True)
+            except Exception as se:
+                print(f"[Warning] Failed to sync slot cancellation to Supabase: {se}")
         return slot
     except ValueError as ve:
         raise HTTPException(400, str(ve))
@@ -582,23 +751,156 @@ async def cancel_slot_endpoint(slot_id: str, user: Caller = Depends(current_user
 
 @app.get("/slots/mentor/{mentor_id}")
 async def get_mentor_open_slots(mentor_id: str):
-    return skillswap_ledger.get_mentor_slots(mentor_id, status_filter="open")
+    if USE_LOCAL_DB:
+        return skillswap_ledger.get_mentor_slots(mentor_id, status_filter="open")
+    now_iso = datetime.now(timezone.utc).isoformat()
+    return await select("availability_slots", {
+        "mentor_id": f"eq.{mentor_id}",
+        "status": "eq.open",
+        "start_time": f"gt.{now_iso}",
+        "order": "start_time.asc",
+        "select": "*",
+    }, service=True)
 
 
 @app.get("/search/mentors")
 async def search_mentors_get(
-    q: str = Query(..., description="Learning goal query"),
+    q: str = Query("", description="Learning goal query"),
     max_rate: Optional[int] = Query(None),
     min_rating: float = Query(0.0),
     limit: int = Query(20),
 ):
-    results = skillswap_ledger.search_mentors_by_goal(
-        goal=q,
-        max_rate=max_rate,
-        min_rating=min_rating,
-        limit=limit,
+    if USE_LOCAL_DB:
+        results = skillswap_ledger.search_mentors_by_goal(
+            goal=q,
+            max_rate=max_rate,
+            min_rating=min_rating,
+            limit=limit,
+        )
+        return {"results": results, "suggest_broader": len(results) == 0}
+
+    # Supabase mode — fast batch lookup of mentors with open slots
+    goal_stripped = q.strip()
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    # Step 1: Fetch upcoming open slots first
+    slot_params = {
+        "status": "eq.open",
+        "start_time": f"gt.{now_iso}",
+        "order": "start_time.asc",
+        "limit": "100",
+        "select": "id,mentor_id,start_time,end_time,rate_credits",
+    }
+    if max_rate is not None:
+        slot_params["rate_credits"] = f"lte.{max_rate}"
+
+    slots_raw = await select("availability_slots", slot_params, service=True)
+    if not slots_raw:
+        return {"results": [], "suggest_broader": True}
+
+    # Group earliest slot per mentor
+    mentor_slot_map = {}
+    for s in slots_raw:
+        mid = s.get("mentor_id")
+        if mid and mid not in mentor_slot_map:
+            mentor_slot_map[mid] = s
+
+    mentor_ids = list(mentor_slot_map.keys())
+    if not mentor_ids:
+        return {"results": [], "suggest_broader": True}
+
+    in_clause = f"({','.join(mentor_ids)})"
+
+    # Step 2: Fetch profiles for these mentors in one batch
+    mentors_raw = await select(
+        "profiles",
+        {
+            "id": f"in.{in_clause}",
+            "status": "eq.active",
+            "mentor_rating_avg": f"gte.{min_rating}",
+            "select": "id,full_name,avatar_url,department,study_year,bio,mentor_rating_avg,mentor_rating_count",
+        },
+        service=True,
     )
-    return {"results": results, "suggest_broader": len(results) == 0}
+    if not mentors_raw:
+        return {"results": [], "suggest_broader": True}
+
+    # Step 3: Fetch offered skills for these mentors in one batch (best-effort)
+    skills_by_user = {}
+    try:
+        skills_raw = await select(
+            "user_skills",
+            {
+                "user_id": f"in.{in_clause}",
+                "kind": "eq.offered",
+                "select": "id,user_id,level,description,hourly_rate_credits,skill_id,skills(id,name,category)",
+            },
+            service=True,
+        )
+        for sk in (skills_raw or []):
+            uid = sk.get("user_id")
+            if uid not in skills_by_user:
+                skills_by_user[uid] = []
+            if isinstance(sk.get("skills"), dict):
+                sk["skill_name"] = sk["skills"].get("name", "")
+                sk["category"] = sk["skills"].get("category", "")
+            else:
+                sk["skill_name"] = sk.get("skill_id", "")
+                sk["category"] = ""
+            skills_by_user[uid].append(sk)
+    except Exception:
+        skills_by_user = {}
+
+    results = []
+    goal_lower = goal_stripped.lower()
+    goal_words = goal_lower.split()
+
+    for m in mentors_raw:
+        mid = m["id"]
+        next_slot = mentor_slot_map.get(mid)
+        slot_rate = (next_slot.get("rate_credits") if next_slot else None) or 1
+        skills = skills_by_user.get(mid, [])
+
+        best_score = 0.5
+        matched_skill = skills[0]["skill_name"] if skills else None
+        effective_rate = skills[0].get("hourly_rate_credits") or slot_rate if skills else slot_rate
+
+        if goal_words:
+            for sk in skills:
+                sname = (sk.get("skill_name") or "").lower()
+                scat = (sk.get("category") or "").lower()
+                sdesc = (sk.get("description") or "").lower()
+                hits = sum(1 for w in goal_words if w in sname or w in scat or w in sdesc)
+                bio_hits = sum(1 for w in goal_words if w in (m.get("bio") or "").lower())
+                score = (hits * 0.6 + bio_hits * 0.2) / max(len(goal_words), 1)
+                if sname and goal_lower in sname:
+                    score = max(score, 0.9)
+                if score > best_score:
+                    best_score = score
+                    matched_skill = sk["skill_name"]
+                    effective_rate = sk.get("hourly_rate_credits") or slot_rate
+
+        results.append({
+            "mentor_id": m["id"],
+            "full_name": m.get("full_name") or "Peer Mentor",
+            "avatar_url": m.get("avatar_url"),
+            "department": m.get("department") or "Campus Mentor",
+            "study_year": m.get("study_year") or "Senior",
+            "bio": m.get("bio") or "Passionate peer mentor ready to help you learn and grow.",
+            "rating": m.get("mentor_rating_avg", 0),
+            "rating_count": m.get("mentor_rating_count", 0),
+            "matched_skill": matched_skill or "Peer Mentorship",
+            "rate_credits": effective_rate,
+            "similarity": round(best_score, 3),
+            "match_score": int(round(best_score * 100)),
+            "offered_skills": [{"id": s.get("id"), "skill_name": s.get("skill_name"), "category": s.get("category"),
+                                 "level": s.get("level"), "description": s.get("description"),
+                                 "hourly_rate_credits": s.get("hourly_rate_credits")} for s in skills],
+            "next_slot": next_slot,
+        })
+
+    results.sort(key=lambda x: (x["similarity"], x["rating"]), reverse=True)
+    return {"results": results[:limit], "suggest_broader": len(results) == 0}
 
 
 @app.post("/search")
@@ -625,12 +927,61 @@ async def search(body: SearchIn, user: Caller = Depends(current_user)):
 
 @app.get("/mentors/{mentor_id}")
 async def get_mentor_profile(mentor_id: str):
-    try:
-        return skillswap_ledger.get_mentor_public_profile(mentor_id)
-    except ValueError as ve:
-        raise HTTPException(404, str(ve))
-    except Exception as e:
-        raise HTTPException(500, f"Error fetching mentor profile: {str(e)}")
+    if USE_LOCAL_DB:
+        try:
+            return skillswap_ledger.get_mentor_public_profile(mentor_id)
+        except ValueError as ve:
+            raise HTTPException(404, str(ve))
+        except Exception as e:
+            raise HTTPException(500, f"Error fetching mentor profile: {str(e)}")
+
+    # Supabase mode
+    profiles = await select(
+        "profiles",
+        {"id": f"eq.{mentor_id}", "select": "id,full_name,avatar_url,department,study_year,bio,mentor_rating_avg,mentor_rating_count,status"},
+        service=True,
+    )
+    if not profiles:
+        raise HTTPException(404, "Mentor not found")
+    m = profiles[0]
+    if m.get("status") != "active":
+        raise HTTPException(404, "Mentor not found or inactive")
+
+    skills = await select(
+        "user_skills",
+        {"user_id": f"eq.{mentor_id}", "kind": "eq.offered",
+         "select": "id,level,description,hourly_rate_credits,skill_id,skills(id,name,category)"},
+        service=True,
+    )
+    for sk in skills:
+        if isinstance(sk.get("skills"), dict):
+            sk["skill_name"] = sk["skills"].get("name", "")
+            sk["category"] = sk["skills"].get("category", "")
+        else:
+            sk["skill_name"] = ""
+            sk["category"] = ""
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    slots = await select(
+        "availability_slots",
+        {"mentor_id": f"eq.{mentor_id}", "status": "eq.open",
+         "start_time": f"gt.{now_iso}", "order": "start_time.asc", "select": "*"},
+        service=True,
+    )
+    return {
+        "id": m["id"],
+        "full_name": m.get("full_name"),
+        "avatar_url": m.get("avatar_url"),
+        "department": m.get("department"),
+        "study_year": m.get("study_year"),
+        "bio": m.get("bio"),
+        "rating": m.get("mentor_rating_avg", 0),
+        "rating_count": m.get("mentor_rating_count", 0),
+        "offered_skills": [{"id": s["id"], "skill_name": s["skill_name"], "category": s["category"],
+                             "level": s.get("level"), "description": s.get("description"),
+                             "hourly_rate_credits": s.get("hourly_rate_credits")} for s in skills],
+        "open_slots": slots,
+    }
 
 
 @app.get("/mentors/{mentor_id}/slots")

@@ -36,12 +36,6 @@ export default function SearchMentorsPage() {
   const [suggestBroader, setSuggestBroader] = useState(false);
 
   const executeSearch = useCallback(async (queryText: string, rateLimit = maxRate, ratingLimit = minRating) => {
-    if (!queryText.trim()) {
-      setResults([]);
-      setHasSearched(false);
-      return;
-    }
-
     setLoading(true);
     setHasSearched(true);
     try {
@@ -55,9 +49,9 @@ export default function SearchMentorsPage() {
     }
   }, [maxRate, minRating]);
 
-  // Auto-search initially with a broad query to show available mentors
+  // Auto-search initially to show available campus mentors
   useEffect(() => {
-    executeSearch("Python or React development");
+    executeSearch("");
   }, [executeSearch]);
 
   const handleFormSubmit = (e: React.FormEvent) => {
@@ -261,7 +255,7 @@ export default function SearchMentorsPage() {
                   <div className="flex items-start justify-between gap-3">
                     <div className="flex items-center gap-3">
                       <div className="w-12 h-12 rounded-xl bg-gradient-to-br from-indigo-500 to-purple-600 text-white font-extrabold flex items-center justify-center text-base shadow-sm">
-                        {mentor.full_name
+                        {(mentor.full_name || "Peer Mentor")
                           .split(" ")
                           .map((n) => n[0])
                           .slice(0, 2)
@@ -269,11 +263,11 @@ export default function SearchMentorsPage() {
                       </div>
                       <div>
                         <h3 className="font-bold text-slate-900 text-base leading-tight">
-                          {mentor.full_name}
+                          {mentor.full_name || "Peer Mentor"}
                         </h3>
                         <p className="text-xs text-slate-500 mt-0.5 flex items-center gap-1">
                           <GraduationCap className="w-3.5 h-3.5 text-slate-400" />
-                          <span>{mentor.department}</span>
+                          <span>{mentor.department || "Campus Mentor"}</span>
                         </p>
                       </div>
                     </div>
@@ -295,7 +289,7 @@ export default function SearchMentorsPage() {
                     <div className="flex items-center justify-between text-xs">
                       <span className="text-slate-500">Matched Skill:</span>
                       <span className="font-bold text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded-md">
-                        {mentor.matched_skill}
+                        {mentor.matched_skill || "Peer Mentorship"}
                       </span>
                     </div>
 

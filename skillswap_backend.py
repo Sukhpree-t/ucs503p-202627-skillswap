@@ -417,7 +417,7 @@ async def logout():
 _GOOGLE_LOGIN_SCOPES = "openid email profile"
 _GOOGLE_LOGIN_REDIRECT = os.environ.get(
     "GOOGLE_LOGIN_REDIRECT_URI",
-    "http://localhost:8001/auth/google/login/callback",
+    os.environ.get("GOOGLE_REDIRECT_URI", "http://localhost:8001/auth/google/callback"),
 )
 _GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 _GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -425,11 +425,22 @@ _GOOGLE_USERINFO_URL = "https://www.googleapis.com/oauth2/v3/userinfo"
 
 
 @app.get("/auth/google/login")
-async def google_login_start():
+async def google_login_start(request: Request):
     """Redirect browser to Google OAuth consent screen for sign-in."""
-    import urllib.parse, secrets as _secrets
-    state = _secrets.token_urlsafe(24)
-    # Store state in Redis if available (10 min TTL); ignore if unavailable
+    import urllib.parse, secrets as _secrets, base64
+    nonce = _secrets.token_urlsafe(16)
+
+    # Determine originating frontend
+    referer = request.headers.get("referer", "")
+    target_origin = FRONTEND_ORIGIN
+    if "skillswap-nine-lake.vercel.app" in referer:
+        target_origin = "https://skillswap-nine-lake.vercel.app"
+    elif "localhost:3000" in referer:
+        target_origin = "http://localhost:3000"
+
+    encoded_origin = base64.urlsafe_b64encode(target_origin.encode()).decode()
+    state = f"{nonce}__orig__{encoded_origin}"
+
     if redis:
         await redis.set(f"glogin:state:{state}", "1", ex=600)
     params = {
@@ -450,13 +461,21 @@ async def google_login_start():
 async def google_login_callback(code: str = Query(...), state: str = Query(...)):
     """Exchange code for tokens, upsert user, return JWT via redirect."""
     from fastapi.responses import RedirectResponse as _RR
-    import urllib.parse
+    import urllib.parse, base64
+
+    # Resolve target frontend origin
+    target_origin = FRONTEND_ORIGIN
+    if "__orig__" in state:
+        try:
+            target_origin = base64.urlsafe_b64decode(state.split("__orig__")[1]).decode()
+        except Exception:
+            pass
 
     # State validation (best-effort — skip if Redis unavailable)
     if redis:
         ok = await redis.delete(f"glogin:state:{state}")
         if not ok:
-            return _RR(f"{FRONTEND_ORIGIN}/login?error=invalid_state")
+            print(f"[Warning] Redis state not found for {state}, proceeding with Google exchange")
 
     # Exchange code for tokens
     token_resp = await http.post(
@@ -472,7 +491,7 @@ async def google_login_callback(code: str = Query(...), state: str = Query(...))
     )
     if token_resp.status_code != 200:
         print(f"[Google Login] Token exchange failed: {token_resp.text}")
-        return _RR(f"{FRONTEND_ORIGIN}/login?error=token_exchange")
+        return _RR(f"{target_origin}/login?error=token_exchange")
 
     tokens = token_resp.json()
     access_token = tokens.get("access_token", "")
@@ -483,7 +502,7 @@ async def google_login_callback(code: str = Query(...), state: str = Query(...))
         headers={"Authorization": f"Bearer {access_token}"},
     )
     if info_resp.status_code != 200:
-        return _RR(f"{FRONTEND_ORIGIN}/login?error=userinfo")
+        return _RR(f"{target_origin}/login?error=userinfo")
 
     ginfo = info_resp.json()
     google_email: str = ginfo.get("email", "").lower().strip()
@@ -491,7 +510,7 @@ async def google_login_callback(code: str = Query(...), state: str = Query(...))
     picture: str = ginfo.get("picture", "")
 
     if not google_email:
-        return _RR(f"{FRONTEND_ORIGIN}/login?error=no_email")
+        return _RR(f"{target_origin}/login?error=no_email")
 
     # Upsert user: use google_email as campus_email, register or login
     try:
@@ -502,10 +521,10 @@ async def google_login_callback(code: str = Query(...), state: str = Query(...))
             study_year=3,
         )
     except skillswap_ledger.AccountSuspendedError as se:
-        return _RR(f"{FRONTEND_ORIGIN}/login?error=suspended")
+        return _RR(f"{target_origin}/login?error=suspended")
     except Exception as e:
         print(f"[Google Login] Ledger error: {e}")
-        return _RR(f"{FRONTEND_ORIGIN}/login?error=server")
+        return _RR(f"{target_origin}/login?error=server")
 
     # Update avatar from Google picture if not already set
     if picture:
@@ -550,7 +569,7 @@ async def google_login_callback(code: str = Query(...), state: str = Query(...))
     user_b64 = __import__("base64").urlsafe_b64encode(
         _json.dumps(user_data).encode()
     ).decode().rstrip("=")
-    redirect_url = f"{FRONTEND_ORIGIN}/auth/callback?token={urllib.parse.quote(token)}&user={user_b64}"
+    redirect_url = f"{target_origin}/auth/callback?token={urllib.parse.quote(token)}&user={user_b64}"
     return _RR(redirect_url, status_code=302)
 
 

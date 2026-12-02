@@ -26,7 +26,7 @@ from typing import Optional
 
 import httpx
 import jwt
-from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import RedirectResponse, JSONResponse
 
 # ---------------------------------------------------------------------------
@@ -160,7 +160,7 @@ async def _get_connection(user_id: str) -> Optional[dict]:
 
 
 async def _upsert_connection(user_id: str, google_email: str, vault_secret_id: str, scopes: list[str]):
-    await _http.post(
+    resp = await _http.post(
         f"{_supabase_url}/rest/v1/calendar_connections",
         headers={**_svc_headers(), "Prefer": "resolution=merge-duplicates,return=minimal"},
         json={
@@ -172,6 +172,9 @@ async def _upsert_connection(user_id: str, google_email: str, vault_secret_id: s
             "revoked_at": None,
         },
     )
+    if resp.status_code >= 400:
+        print(f"[Google Calendar] Failed to upsert calendar_connections ({resp.status_code}): {resp.text}")
+        raise HTTPException(502, "Failed to save calendar connection")
 
 
 async def _revoke_connection(user_id: str):
@@ -257,30 +260,46 @@ async def _require_user(authorization: str = Header(default="")):
     return await _current_user(authorization=authorization)
 
 
+def _resolve_origin(request: Request) -> str:
+    """Resolve frontend origin from headers so OAuth redirects back to the caller."""
+    origin_hdr = request.headers.get("origin", "")
+    referer_hdr = request.headers.get("referer", "")
+    fwd_host = request.headers.get("x-forwarded-host", "")
+    combined = f"{origin_hdr} {referer_hdr} {fwd_host}"
+    if "skillswap-nine-lake.vercel.app" in combined:
+        return "https://skillswap-nine-lake.vercel.app"
+    if "localhost:3000" in combined:
+        return "http://localhost:3000"
+    return FRONTEND_ORIGIN
+
+
 @router.get("/authorize")
-async def google_authorize(user=Depends(_require_user)):
+async def google_authorize(request: Request, user=Depends(_require_user)):
     """
-    Kick off OAuth. Generates state token + PKCE pair, stores both in Redis for 10 min,
-    then returns JSON with authorize_url (frontend redirects the browser there).
-    Returns JSON so the frontend can call this with fetch+Authorization header.
+    Kick off OAuth for Google Calendar connection.
+    Encodes PKCE code_verifier, user.id, and target_origin in state so callback
+    can complete token exchange anywhere without cross-server Redis coupling.
     """
     if not GOOGLE_CLIENT_ID or not GOOGLE_CLIENT_SECRET:
         raise HTTPException(503, "Google OAuth not configured (missing GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET)")
 
-    state = secrets.token_urlsafe(32)
     code_verifier, code_challenge = _pkce_pair()
+    target_origin = _resolve_origin(request)
 
-    # Store in Redis (10-min TTL). Key = oauth_state:{state}
+    encoded_origin = base64.urlsafe_b64encode(target_origin.encode()).decode()
+    nonce = secrets.token_urlsafe(16)
+    # Self-contained state token
+    state = f"{nonce}__cv__{code_verifier}__uid__{user.id}__orig__{encoded_origin}"
+
     if _redis:
-        await _redis.set(
-            f"oauth_state:{state}",
-            json.dumps({"user_id": user.id, "code_verifier": code_verifier}),
-            ex=600,
-        )
-    else:
-        # Fallback: encode user_id in state (less secure but functional for local dev)
-        # In production Redis must be available
-        pass
+        try:
+            await _redis.set(
+                f"oauth_state:{state}",
+                json.dumps({"user_id": user.id, "code_verifier": code_verifier}),
+                ex=600,
+            )
+        except Exception:
+            pass
 
     params = {
         "client_id": GOOGLE_CLIENT_ID,
@@ -291,12 +310,11 @@ async def google_authorize(user=Depends(_require_user)):
         "code_challenge": code_challenge,
         "code_challenge_method": "S256",
         "access_type": "offline",
-        "prompt": "consent",   # always ask for consent so we always get a refresh_token
+        "prompt": "consent",
     }
     import urllib.parse
     query = urllib.parse.urlencode(params)
     authorize_url = f"{GOOGLE_AUTH_URL}?{query}"
-    # Return JSON — the frontend does window.location.href = authorize_url
     return JSONResponse({"authorize_url": authorize_url})
 
 
@@ -321,7 +339,7 @@ async def google_callback(
             pass
 
     if error:
-        return RedirectResponse(f"{target_origin}/login?error={error}")
+        return RedirectResponse(f"{target_origin}/profile?google=error&reason={error}")
 
     if not code:
         raise HTTPException(400, "Missing code from Google")
@@ -331,104 +349,61 @@ async def google_callback(
     user_id = None
     code_verifier = None
 
-    if _redis and state:
-        raw = await _redis.get(f"oauth_state:{state}")
-        if raw:
+    # First try self-contained state parameter (works cross-server)
+    if state and "__cv__" in state:
+        try:
+            parts = state.split("__cv__")[1]
+            code_verifier = parts.split("__uid__")[0]
+            rest = parts.split("__uid__")[1]
+            user_id = rest.split("__orig__")[0] if "__orig__" in rest else rest
             is_calendar = True
-            await _redis.delete(f"oauth_state:{state}")
-            try:
+        except Exception:
+            pass
+
+    # Second try Redis state lookup
+    if not is_calendar and _redis and state:
+        try:
+            raw = await _redis.get(f"oauth_state:{state}")
+            if raw:
+                is_calendar = True
+                await _redis.delete(f"oauth_state:{state}")
                 payload = json.loads(raw)
                 user_id = payload.get("user_id")
                 code_verifier = payload.get("code_verifier")
-            except Exception:
-                pass
-
-    if is_calendar and user_id:
-        # Flow 1: Google Calendar connect for an existing user
-        tokens = await exchange_code(code, code_verifier)
-        refresh_token = tokens.get("refresh_token")
-        if not refresh_token:
-            return RedirectResponse(f"{target_origin}/profile?google=error&reason=no_refresh_token")
-
-        userinfo_resp = await _http.get(
-            GOOGLE_USERINFO_URL,
-            headers={"Authorization": f"Bearer {tokens['access_token']}"},
-        )
-        google_email = userinfo_resp.json().get("email", "unknown@google.com")
-
-        secret_name = f"google_refresh_{user_id}"
-        try:
-            vault_secret_id = await _vault_store(refresh_token, secret_name)
         except Exception:
-            vault_secret_id = f"PENDING_VAULT_{secrets.token_hex(8)}"
+            pass
 
-        await _upsert_connection(user_id, google_email, str(vault_secret_id), SCOPES)
-        return RedirectResponse(f"{target_origin}/profile?google=connected", status_code=302)
+    if not (is_calendar and user_id):
+        raise HTTPException(400, "OAuth state expired or invalid. Please try connecting again.")
 
-    # Flow 2: Google Sign-In / Login
+    # Google Calendar connect for an existing user
     try:
-        tokens = await exchange_code(code, None)
+        tokens = await exchange_code(code, code_verifier)
     except Exception as te:
-        print(f"[Google Auth] Exchange error: {te}")
-        return RedirectResponse(f"{target_origin}/login?error=token_exchange")
+        print(f"[Google Calendar] Token exchange error: {te}")
+        return RedirectResponse(f"{target_origin}/profile?google=error&reason=token_exchange")
 
-    access_token = tokens.get("access_token", "")
+    refresh_token = tokens.get("refresh_token")
+    if not refresh_token:
+        return RedirectResponse(f"{target_origin}/profile?google=error&reason=no_refresh_token")
+
     userinfo_resp = await _http.get(
         GOOGLE_USERINFO_URL,
-        headers={"Authorization": f"Bearer {access_token}"},
+        headers={"Authorization": f"Bearer {tokens['access_token']}"},
     )
-    if userinfo_resp.status_code != 200:
-        return RedirectResponse(f"{target_origin}/login?error=userinfo")
+    google_email = userinfo_resp.json().get("email", "unknown@google.com")
 
-    ginfo = userinfo_resp.json()
-    google_email = ginfo.get("email", "").lower().strip()
-    google_name = ginfo.get("name") or ginfo.get("given_name") or google_email.split("@")[0].title()
-    picture = ginfo.get("picture", "")
-
-    if not google_email:
-        return RedirectResponse(f"{target_origin}/login?error=no_email")
-
-    import skillswap_ledger
+    secret_name = f"google_refresh_{user_id}"
     try:
-        user_data = skillswap_ledger.register_or_login_campus_user(
-            campus_email=google_email,
-            full_name=google_name,
-            department="Computer Science & Engineering",
-            study_year=3,
-        )
-    except skillswap_ledger.AccountSuspendedError:
-        return RedirectResponse(f"{target_origin}/login?error=suspended")
-    except Exception as e:
-        print(f"[Google Auth] Ledger registration error: {e}")
-        return RedirectResponse(f"{target_origin}/login?error=server")
+        vault_secret_id = await _vault_store(refresh_token, secret_name)
+    except Exception:
+        vault_secret_id = f"PENDING_VAULT_{secrets.token_hex(8)}"
 
-    # Mint JWT (7-day validity)
-    jwt_secret = os.environ.get("JWT_SECRET", "skillswap-dev-secret-ucs503-2026")
-    payload = {
-        "sub": user_data["id"],
-        "email": user_data["campus_email"],
-        "full_name": user_data["full_name"],
-        "role": user_data.get("role", "student"),
-        "exp": datetime.now(timezone.utc) + timedelta(days=7),
-    }
-    jwt_token = jwt.encode(payload, jwt_secret, algorithm="HS256")
-
-    user_json = json.dumps({
-        "id": user_data["id"],
-        "campus_email": user_data["campus_email"],
-        "full_name": user_data["full_name"],
-        "department": user_data.get("department", "Computer Science & Engineering"),
-        "study_year": user_data.get("study_year", 3),
-        "bio": user_data.get("bio", ""),
-        "avatar_url": user_data.get("avatar_url") or picture,
-        "role": user_data.get("role", "student"),
-        "status": user_data.get("status", "active"),
-        "mentor_rating_avg": user_data.get("mentor_rating_avg", 0.0),
-        "mentor_rating_count": user_data.get("mentor_rating_count", 0),
-        "balance": 3,
-    })
-    user_b64 = base64.urlsafe_b64encode(user_json.encode()).decode()
-    return RedirectResponse(f"{target_origin}/auth/callback?token={jwt_token}&user={user_b64}", status_code=302)
+    try:
+        await _upsert_connection(user_id, google_email, str(vault_secret_id), SCOPES)
+    except Exception:
+        return RedirectResponse(f"{target_origin}/profile?google=error&reason=save_failed")
+    return RedirectResponse(f"{target_origin}/profile?google=connected", status_code=302)
 
 
 @router.get("/status")

@@ -320,6 +320,166 @@ class CampusLoginIn(BaseModel):
     study_year: Optional[int] = 3
 
 
+def _resolve_frontend_origin(request: Request) -> str:
+    """Resolve originating frontend URL so OAuth redirects back to the caller."""
+    combined = " ".join([
+        request.headers.get("origin", ""),
+        request.headers.get("referer", ""),
+        request.headers.get("x-forwarded-host", ""),
+    ])
+    if "skillswap-nine-lake.vercel.app" in combined:
+        return "https://skillswap-nine-lake.vercel.app"
+    if "localhost:3000" in combined:
+        return "http://localhost:3000"
+    return FRONTEND_ORIGIN
+
+
+def _hydrate_local_user_from_supabase(supa_prof: dict, balance: int = 3) -> dict:
+    """Mirror an existing Supabase profile + account into local SQLite using the same UUID."""
+    import uuid as _uuid
+    uid = supa_prof["id"]
+    email = (supa_prof.get("campus_email") or "").strip().lower()
+    full_name = supa_prof.get("full_name") or (email.split("@")[0].title() if email else "Peer Learner")
+    avatar_url = supa_prof.get("avatar_url") or f"https://api.dicebear.com/7.x/bottts/svg?seed={email or uid}"
+    dept = supa_prof.get("department") or "Computer Science & Engineering"
+    year = supa_prof.get("study_year") or 3
+    if not isinstance(year, int) or not (1 <= year <= 6):
+        year = 3
+    bio = supa_prof.get("bio") or "Peer learner and mentor eager to exchange skills."
+    role = supa_prof.get("role") if supa_prof.get("role") in ("peer", "admin") else "peer"
+    status = supa_prof.get("status") if supa_prof.get("status") in ("active", "suspended") else "active"
+    now = datetime.now(timezone.utc).isoformat()
+
+    conn = skillswap_ledger.get_connection()
+    try:
+        with conn:
+            # Remove any stale local placeholder for the same email with a different UUID
+            if email:
+                stale = conn.execute(
+                    "SELECT id FROM profiles WHERE campus_email = ? AND id != ?", (email, uid)
+                ).fetchone()
+                if stale:
+                    conn.execute("DELETE FROM accounts WHERE owner_id = ?", (stale["id"],))
+                    conn.execute("DELETE FROM profiles WHERE id = ?", (stale["id"],))
+
+            existing = conn.execute("SELECT id FROM profiles WHERE id = ?", (uid,)).fetchone()
+            if existing:
+                conn.execute(
+                    """
+                    UPDATE profiles
+                    SET full_name = ?, avatar_url = ?, department = ?, study_year = ?,
+                        bio = ?, role = ?, status = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (full_name, avatar_url, dept, year, bio, role, status, now, uid),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO profiles (id, campus_email, full_name, avatar_url, department, study_year, bio, role, status, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (uid, email, full_name, avatar_url, dept, year, bio, role, status, now, now),
+                )
+
+            acc = conn.execute("SELECT id FROM accounts WHERE owner_id = ?", (uid,)).fetchone()
+            if acc:
+                conn.execute("UPDATE accounts SET balance = ? WHERE owner_id = ?", (max(0, int(balance)), uid))
+            else:
+                conn.execute(
+                    "INSERT INTO accounts (id, kind, owner_id, balance, created_at) VALUES (?, 'user', ?, ?, ?)",
+                    (str(_uuid.uuid4()), uid, max(0, int(balance)), now),
+                )
+    finally:
+        conn.close()
+
+    return {
+        "id": uid,
+        "campus_email": email,
+        "full_name": full_name,
+        "avatar_url": avatar_url,
+        "department": dept,
+        "study_year": year,
+        "bio": bio,
+        "role": role,
+        "status": status,
+        "balance": balance,
+    }
+
+
+async def _upsert_user_across_stores(
+    email: str,
+    full_name: str,
+    department: str = "Computer Science & Engineering",
+    study_year: int = 3,
+    avatar_url: Optional[str] = None,
+) -> dict:
+    """
+    Look up or register user while keeping Supabase and local SQLite UUIDs identical.
+    """
+    email_norm = email.strip().lower()
+    if not USE_LOCAL_DB:
+        try:
+            supa_rows = await select("profiles", {"campus_email": f"eq.{email_norm}"}, service=True)
+            if supa_rows:
+                sp = supa_rows[0]
+                if sp.get("status") == "suspended":
+                    raise skillswap_ledger.AccountSuspendedError(
+                        sp.get("suspension_reason") or "Account suspended by campus administrator"
+                    )
+                if avatar_url and sp.get("avatar_url") != avatar_url:
+                    try:
+                        await patch("profiles", {"id": f"eq.{sp['id']}"}, {"avatar_url": avatar_url}, service=True)
+                        sp["avatar_url"] = avatar_url
+                    except Exception:
+                        pass
+                acc_rows = await select("accounts", {"owner_id": f"eq.{sp['id']}", "kind": "eq.user"}, service=True)
+                if not acc_rows:
+                    await insert("accounts", {"owner_id": sp["id"], "kind": "user", "balance": 3}, service=True)
+                    bal = 3
+                else:
+                    bal = acc_rows[0].get("balance", 3)
+                return _hydrate_local_user_from_supabase(sp, balance=bal)
+        except skillswap_ledger.AccountSuspendedError:
+            raise
+        except Exception as se:
+            print(f"[Warning] Supabase lookup by email failed, falling back to local ledger: {se}")
+
+    user_data = skillswap_ledger.register_or_login_campus_user(
+        campus_email=email_norm,
+        full_name=full_name,
+        avatar_url=avatar_url,
+        department=department,
+        study_year=study_year,
+    )
+
+    if not USE_LOCAL_DB:
+        try:
+            supa_prof = await select("profiles", {"id": f"eq.{user_data['id']}"}, service=True)
+            if not supa_prof:
+                await insert("profiles", {
+                    "id": user_data["id"],
+                    "campus_email": user_data["campus_email"],
+                    "full_name": user_data["full_name"],
+                    "department": user_data.get("department") or department,
+                    "study_year": user_data.get("study_year") or study_year,
+                    "role": user_data.get("role") or "peer",
+                    "status": user_data.get("status") or "active",
+                    "avatar_url": avatar_url or user_data.get("avatar_url"),
+                }, service=True)
+            supa_acc = await select("accounts", {"owner_id": f"eq.{user_data['id']}", "kind": "eq.user"}, service=True)
+            if not supa_acc:
+                await insert("accounts", {
+                    "owner_id": user_data["id"],
+                    "kind": "user",
+                    "balance": user_data.get("balance", 3),
+                }, service=True)
+        except Exception as se:
+            print(f"[Warning] Failed to sync profile/account to Supabase: {se}")
+
+    return user_data
+
+
 @app.post("/auth/campus-sso")
 async def campus_sso_login(
     body: CampusLoginIn,
@@ -345,10 +505,10 @@ async def campus_sso_login(
     full_name = body.full_name or email.split("@")[0].replace(".", " ").title()
 
     try:
-        user_data = skillswap_ledger.register_or_login_campus_user(
-            campus_email=email,
+        user_data = await _upsert_user_across_stores(
+            email=email,
             full_name=full_name,
-            department=body.department,
+            department=body.department or "Computer Science & Engineering",
             study_year=body.study_year or 3,
         )
     except skillswap_ledger.AccountSuspendedError as se:
@@ -373,37 +533,12 @@ async def campus_sso_login(
         "exp": datetime.now(timezone.utc) + timedelta(days=7),
     }
     token = jwt.encode(payload, JWT_SECRET, algorithm="HS256")
-
-    # Ensure profile and account exist in Supabase for PostgreSQL ACID booking RPC
-    try:
-        supa_prof = await select("profiles", {"id": f"eq.{user_data['id']}"}, service=True)
-        if not supa_prof:
-            await insert("profiles", {
-                "id": user_data["id"],
-                "campus_email": user_data["campus_email"],
-                "full_name": user_data["full_name"],
-                "department": user_data.get("department") or "Computer Science & Engineering",
-                "study_year": user_data.get("study_year") or 3,
-                "role": user_data.get("role") or "peer",
-                "status": user_data.get("status") or "active",
-            }, service=True)
-        supa_acc = await select("accounts", {"owner_id": f"eq.{user_data['id']}", "kind": "eq.user"}, service=True)
-        if not supa_acc:
-            await insert("accounts", {
-                "owner_id": user_data["id"],
-                "kind": "user",
-                "balance": 3,
-            }, service=True)
-    except Exception as se:
-        print(f"[Warning] Failed to sync profile/account to Supabase: {se}")
-
     return {"token": token, "user": user_data}
 
 
 @app.get("/auth/me")
 async def get_current_user_profile(user: Caller = Depends(current_user)):
-    profile = skillswap_ledger.get_profile_data(user.id)
-    return profile
+    return await get_my_profile(user)
 
 
 @app.post("/auth/logout")
@@ -429,20 +564,15 @@ async def google_login_start(request: Request):
     """Redirect browser to Google OAuth consent screen for sign-in."""
     import urllib.parse, secrets as _secrets, base64
     nonce = _secrets.token_urlsafe(16)
-
-    # Determine originating frontend
-    referer = request.headers.get("referer", "")
-    target_origin = FRONTEND_ORIGIN
-    if "skillswap-nine-lake.vercel.app" in referer:
-        target_origin = "https://skillswap-nine-lake.vercel.app"
-    elif "localhost:3000" in referer:
-        target_origin = "http://localhost:3000"
-
+    target_origin = _resolve_frontend_origin(request)
     encoded_origin = base64.urlsafe_b64encode(target_origin.encode()).decode()
     state = f"{nonce}__orig__{encoded_origin}"
 
     if redis:
-        await redis.set(f"glogin:state:{state}", "1", ex=600)
+        try:
+            await redis.set(f"glogin:state:{state}", "1", ex=600)
+        except Exception:
+            pass
     params = {
         "client_id": GOOGLE_CLIENT_ID,
         "redirect_uri": _GOOGLE_LOGIN_REDIRECT,
@@ -458,26 +588,33 @@ async def google_login_start(request: Request):
 
 
 @app.get("/auth/google/login/callback")
-async def google_login_callback(code: str = Query(...), state: str = Query(...)):
+async def google_login_callback(
+    code: Optional[str] = Query(None),
+    state: Optional[str] = Query(None),
+    error: Optional[str] = Query(None),
+):
     """Exchange code for tokens, upsert user, return JWT via redirect."""
     from fastapi.responses import RedirectResponse as _RR
     import urllib.parse, base64
 
-    # Resolve target frontend origin
     target_origin = FRONTEND_ORIGIN
-    if "__orig__" in state:
+    if state and "__orig__" in state:
         try:
             target_origin = base64.urlsafe_b64decode(state.split("__orig__")[1]).decode()
         except Exception:
             pass
 
-    # State validation (best-effort — skip if Redis unavailable)
-    if redis:
-        ok = await redis.delete(f"glogin:state:{state}")
-        if not ok:
-            print(f"[Warning] Redis state not found for {state}, proceeding with Google exchange")
+    if error or not code:
+        return _RR(f"{target_origin}/login?error={error or 'missing_code'}")
 
-    # Exchange code for tokens
+    if redis and state:
+        try:
+            ok = await redis.delete(f"glogin:state:{state}")
+            if not ok:
+                print(f"[Warning] Redis state not found for {state}, proceeding with Google exchange")
+        except Exception:
+            pass
+
     token_resp = await http.post(
         _GOOGLE_TOKEN_URL,
         data={
@@ -496,7 +633,6 @@ async def google_login_callback(code: str = Query(...), state: str = Query(...))
     tokens = token_resp.json()
     access_token = tokens.get("access_token", "")
 
-    # Fetch user info from Google
     info_resp = await http.get(
         _GOOGLE_USERINFO_URL,
         headers={"Authorization": f"Bearer {access_token}"},
@@ -512,49 +648,20 @@ async def google_login_callback(code: str = Query(...), state: str = Query(...))
     if not google_email:
         return _RR(f"{target_origin}/login?error=no_email")
 
-    # Upsert user: use google_email as campus_email, register or login
     try:
-        user_data = skillswap_ledger.register_or_login_campus_user(
-            campus_email=google_email,
+        user_data = await _upsert_user_across_stores(
+            email=google_email,
             full_name=google_name,
             department="Computer Science & Engineering",
             study_year=3,
+            avatar_url=picture or None,
         )
-    except skillswap_ledger.AccountSuspendedError as se:
+    except skillswap_ledger.AccountSuspendedError:
         return _RR(f"{target_origin}/login?error=suspended")
     except Exception as e:
-        print(f"[Google Login] Ledger error: {e}")
+        print(f"[Google Login] Upsert error: {e}")
         return _RR(f"{target_origin}/login?error=server")
 
-    # Update avatar from Google picture if not already set
-    if picture:
-        try:
-            await patch("profiles", {"id": f"eq.{user_data['id']}"}, {"avatar_url": picture}, service=True)
-            user_data["avatar_url"] = picture
-        except Exception:
-            pass
-
-    # Ensure Supabase profile + account exist
-    try:
-        supa_prof = await select("profiles", {"id": f"eq.{user_data['id']}"}, service=True)
-        if not supa_prof:
-            await insert("profiles", {
-                "id": user_data["id"],
-                "campus_email": user_data["campus_email"],
-                "full_name": user_data["full_name"],
-                "department": user_data.get("department") or "Computer Science & Engineering",
-                "study_year": user_data.get("study_year") or 3,
-                "role": user_data.get("role") or "peer",
-                "status": user_data.get("status") or "active",
-                "avatar_url": picture or None,
-            }, service=True)
-        supa_acc = await select("accounts", {"owner_id": f"eq.{user_data['id']}", "kind": "eq.user"}, service=True)
-        if not supa_acc:
-            await insert("accounts", {"owner_id": user_data["id"], "kind": "user", "balance": 3}, service=True)
-    except Exception as se:
-        print(f"[Warning] Google login profile sync failed: {se}")
-
-    # Mint JWT (7 days)
     payload = {
         "sub": user_data["id"],
         "email": user_data["campus_email"],
@@ -564,7 +671,6 @@ async def google_login_callback(code: str = Query(...), state: str = Query(...))
     }
     token = jwt.encode(payload, JWT_SECRET, algorithm="HS256")
 
-    # Redirect to frontend callback with token + user encoded
     import json as _json
     user_b64 = __import__("base64").urlsafe_b64encode(
         _json.dumps(user_data).encode()
@@ -592,7 +698,20 @@ class SkillAddIn(BaseModel):
 
 @app.get("/profile/me")
 async def get_my_profile(user: Caller = Depends(current_user)):
-    return skillswap_ledger.get_profile_data(user.id)
+    try:
+        return skillswap_ledger.get_profile_data(user.id)
+    except ValueError:
+        if not USE_LOCAL_DB:
+            try:
+                supa_prof = await select("profiles", {"id": f"eq.{user.id}"}, service=True)
+                if supa_prof:
+                    acc = await select("accounts", {"owner_id": f"eq.{user.id}", "kind": "eq.user"}, service=True)
+                    bal = acc[0].get("balance", 3) if acc else 3
+                    _hydrate_local_user_from_supabase(supa_prof[0], balance=bal)
+                    return skillswap_ledger.get_profile_data(user.id)
+            except Exception as se:
+                print(f"[Warning] Failed to hydrate profile {user.id} from Supabase: {se}")
+        raise HTTPException(404, "Profile not found")
 
 
 @app.put("/profile/me")

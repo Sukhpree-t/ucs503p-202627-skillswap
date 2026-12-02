@@ -344,7 +344,7 @@ def _resolve_frontend_origin(request: Request) -> str:
 
 
 def _hydrate_local_user_from_supabase(supa_prof: dict, balance: int = 3) -> dict:
-    """Mirror an existing Supabase profile + account into local SQLite using the same UUID."""
+    """Mirror an existing Supabase profile + account into local SQLite while preserving zero-sum ledger invariant."""
     import uuid as _uuid
     uid = supa_prof["id"]
     email = (supa_prof.get("campus_email") or "").strip().lower()
@@ -357,6 +357,7 @@ def _hydrate_local_user_from_supabase(supa_prof: dict, balance: int = 3) -> dict
     bio = supa_prof.get("bio") or "Peer learner and mentor eager to exchange skills."
     role = supa_prof.get("role") if supa_prof.get("role") in ("peer", "admin") else "peer"
     status = supa_prof.get("status") if supa_prof.get("status") in ("active", "suspended") else "active"
+    target_balance = max(0, int(balance))
     now = datetime.now(timezone.utc).isoformat()
 
     conn = skillswap_ledger.get_connection()
@@ -391,13 +392,52 @@ def _hydrate_local_user_from_supabase(supa_prof: dict, balance: int = 3) -> dict
                     (uid, email, full_name, avatar_url, dept, year, bio, role, status, now, now),
                 )
 
-            acc = conn.execute("SELECT id FROM accounts WHERE owner_id = ?", (uid,)).fetchone()
-            if acc:
-                conn.execute("UPDATE accounts SET balance = ? WHERE owner_id = ?", (max(0, int(balance)), uid))
-            else:
+            mint_acc = conn.execute("SELECT id, balance FROM accounts WHERE kind = 'mint'").fetchone()
+            if not mint_acc:
+                mint_id = str(_uuid.uuid4())
                 conn.execute(
-                    "INSERT INTO accounts (id, kind, owner_id, balance, created_at) VALUES (?, 'user', ?, ?, ?)",
-                    (str(_uuid.uuid4()), uid, max(0, int(balance)), now),
+                    "INSERT INTO accounts (id, kind, owner_id, balance, created_at) VALUES (?, 'mint', NULL, 0, ?)",
+                    (mint_id, now),
+                )
+            else:
+                mint_id = mint_acc["id"]
+
+            # Keep SUM(accounts.balance) == 0 before applying double-entry delta
+            non_mint_sum = conn.execute(
+                "SELECT COALESCE(SUM(balance), 0) AS total FROM accounts WHERE kind != 'mint'"
+            ).fetchone()["total"]
+            conn.execute("UPDATE accounts SET balance = ? WHERE id = ?", (-non_mint_sum, mint_id))
+
+            acc = conn.execute("SELECT id, balance FROM accounts WHERE owner_id = ?", (uid,)).fetchone()
+            if not acc:
+                acc_id = str(_uuid.uuid4())
+                conn.execute(
+                    "INSERT INTO accounts (id, kind, owner_id, balance, created_at) VALUES (?, 'user', ?, 0, ?)",
+                    (acc_id, uid, now),
+                )
+                current_balance = 0
+            else:
+                acc_id = acc["id"]
+                current_balance = acc["balance"]
+
+            delta = target_balance - current_balance
+            if delta > 0:
+                skillswap_ledger.post_transfer(
+                    from_acc_id=mint_id,
+                    to_acc_id=acc_id,
+                    amount=delta,
+                    tx_type="starter_grant",
+                    description="Synced balance from Supabase",
+                    conn=conn,
+                )
+            elif delta < 0:
+                skillswap_ledger.post_transfer(
+                    from_acc_id=acc_id,
+                    to_acc_id=mint_id,
+                    amount=-delta,
+                    tx_type="settlement",
+                    description="Reconciled balance from Supabase",
+                    conn=conn,
                 )
     finally:
         conn.close()
@@ -412,7 +452,7 @@ def _hydrate_local_user_from_supabase(supa_prof: dict, balance: int = 3) -> dict
         "bio": bio,
         "role": role,
         "status": status,
-        "balance": balance,
+        "balance": target_balance,
     }
 
 

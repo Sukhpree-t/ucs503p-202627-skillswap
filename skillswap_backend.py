@@ -243,6 +243,15 @@ async def patch(table: str, match: dict, values: dict, token: Optional[str] = No
     return r.json()
 
 
+async def delete_row(table: str, match: dict, token: Optional[str] = None, service: bool = False):
+    c = get_http_client()
+    h = {**_headers(token, service), "Prefer": "return=minimal"}
+    r = await c.delete(f"{SUPABASE_URL}/rest/v1/{table}", params=match, headers=h)
+    if r.status_code >= 400:
+        raise_from_pg(r)
+    return True
+
+
 # ----------------------------------------------------------------------------
 # Auth: validate token via local JWT secret or Supabase Auth
 # ----------------------------------------------------------------------------
@@ -696,6 +705,61 @@ class SkillAddIn(BaseModel):
     description: Optional[str] = None
 
 
+async def _ensure_supabase_skills_synced(user_id: str, profile_data: dict):
+    """Sync a user's SQLite skills into Supabase skills + user_skills tables."""
+    if USE_LOCAL_DB:
+        return
+    try:
+        all_items = [
+            ("offered", sk) for sk in (profile_data.get("offered_skills") or [])
+        ] + [
+            ("desired", sk) for sk in (profile_data.get("desired_skills") or [])
+        ]
+        for kind, sk in all_items:
+            sname = (sk.get("name") or "").strip()
+            slug = (sk.get("slug") or sname.lower().replace(" ", "-").replace("&", "and")).strip()
+            cat = sk.get("category") or "Peer Catalog"
+            if not sname or not slug:
+                continue
+
+            # Find or create catalog skill in Supabase
+            supa_skills = await select("skills", {"slug": f"eq.{slug}", "select": "id"}, service=True)
+            if supa_skills:
+                supa_skill_id = supa_skills[0]["id"]
+            else:
+                created = await insert("skills", {
+                    "id": sk.get("skill_id"),
+                    "name": sname,
+                    "slug": slug,
+                    "category": cat,
+                }, service=True)
+                supa_skill_id = created[0]["id"]
+
+            # Upsert user_skills row in Supabase
+            existing = await select(
+                "user_skills",
+                {"user_id": f"eq.{user_id}", "skill_id": f"eq.{supa_skill_id}", "kind": f"eq.{kind}", "select": "id"},
+                service=True,
+            )
+            payload = {
+                "level": sk.get("level") or "intermediate",
+                "description": sk.get("description"),
+                "hourly_rate_credits": sk.get("hourly_rate_credits") if kind == "offered" else None,
+            }
+            if existing:
+                await patch("user_skills", {"id": f"eq.{existing[0]['id']}"}, payload, service=True)
+            else:
+                await insert("user_skills", {
+                    "id": sk.get("id"),
+                    "user_id": user_id,
+                    "skill_id": supa_skill_id,
+                    "kind": kind,
+                    **payload,
+                }, service=True)
+    except Exception as se:
+        print(f"[Warning] Failed to sync user_skills to Supabase: {se}")
+
+
 @app.get("/profile/me")
 async def get_my_profile(user: Caller = Depends(current_user)):
     try:
@@ -708,6 +772,23 @@ async def get_my_profile(user: Caller = Depends(current_user)):
                     acc = await select("accounts", {"owner_id": f"eq.{user.id}", "kind": "eq.user"}, service=True)
                     bal = acc[0].get("balance", 3) if acc else 3
                     _hydrate_local_user_from_supabase(supa_prof[0], balance=bal)
+                    # Hydrate skills from Supabase if any exist
+                    supa_usk = await select(
+                        "user_skills",
+                        {"user_id": f"eq.{user.id}", "select": "kind,level,description,hourly_rate_credits,skills(name)"},
+                        service=True,
+                    )
+                    for row in (supa_usk or []):
+                        sk_name = (row.get("skills") or {}).get("name")
+                        if sk_name:
+                            skillswap_ledger.add_user_skill(
+                                user_id=user.id,
+                                skill_name=sk_name,
+                                kind=row.get("kind") or "offered",
+                                level=row.get("level") or "intermediate",
+                                hourly_rate_credits=row.get("hourly_rate_credits"),
+                                description=row.get("description"),
+                            )
                     return skillswap_ledger.get_profile_data(user.id)
             except Exception as se:
                 print(f"[Warning] Failed to hydrate profile {user.id} from Supabase: {se}")
@@ -716,12 +797,35 @@ async def get_my_profile(user: Caller = Depends(current_user)):
 
 @app.put("/profile/me")
 async def update_my_profile(body: ProfileUpdateIn, user: Caller = Depends(current_user)):
-    return skillswap_ledger.update_profile(
-        user_id=user.id,
-        bio=body.bio,
-        department=body.department,
-        study_year=body.study_year,
-    )
+    try:
+        updated = skillswap_ledger.update_profile(
+            user_id=user.id,
+            bio=body.bio,
+            department=body.department,
+            study_year=body.study_year,
+        )
+    except ValueError:
+        await get_my_profile(user)
+        updated = skillswap_ledger.update_profile(
+            user_id=user.id,
+            bio=body.bio,
+            department=body.department,
+            study_year=body.study_year,
+        )
+    if not USE_LOCAL_DB:
+        try:
+            vals = {}
+            if body.bio is not None:
+                vals["bio"] = body.bio
+            if body.department is not None:
+                vals["department"] = body.department
+            if body.study_year is not None:
+                vals["study_year"] = body.study_year
+            if vals:
+                await patch("profiles", {"id": f"eq.{user.id}"}, vals, service=True)
+        except Exception as se:
+            print(f"[Warning] Failed to sync profile update to Supabase: {se}")
+    return updated
 
 
 @app.get("/skills")
@@ -744,6 +848,7 @@ async def add_skill_to_profile(body: SkillAddIn, user: Caller = Depends(current_
             hourly_rate_credits=body.hourly_rate_credits,
             description=body.description,
         )
+        await _ensure_supabase_skills_synced(user.id, updated)
         return updated
     except ValueError as ve:
         raise HTTPException(422, str(ve))
@@ -755,6 +860,11 @@ async def add_skill_to_profile(body: SkillAddIn, user: Caller = Depends(current_
 async def remove_skill_from_profile(user_skill_id: str, user: Caller = Depends(current_user)):
     try:
         updated = skillswap_ledger.delete_user_skill(user.id, user_skill_id)
+        if not USE_LOCAL_DB:
+            try:
+                await delete_row("user_skills", {"id": f"eq.{user_skill_id}", "user_id": f"eq.{user.id}"}, service=True)
+            except Exception as se:
+                print(f"[Warning] Failed to delete skill from Supabase: {se}")
         return updated
     except Exception as e:
         raise HTTPException(500, f"Error removing skill: {str(e)}")
@@ -826,22 +936,13 @@ async def get_my_slots(user: Caller = Depends(current_user)):
 @app.post("/slots")
 async def create_availability_slot_endpoint(body: SlotCreateIn, user: Caller = Depends(current_user)):
     if not USE_LOCAL_DB:
-        # Ensure mentor profile exists in SQLite so ledger checks don't fail
+        # Ensure mentor profile exists in SQLite with full schema columns
         try:
-            conn = skillswap_ledger.get_connection()
-            with conn:
-                p = conn.execute("SELECT id FROM profiles WHERE id = ?", (user.id,)).fetchone()
-                if not p:
-                    profs = await select("profiles", {"id": f"eq.{user.id}", "select": "*"}, service=True)
-                    if profs:
-                        pr = profs[0]
-                        conn.execute(
-                            "INSERT OR IGNORE INTO profiles (id, full_name, avatar_url, department, study_year, bio, status) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                            (pr["id"], pr.get("full_name") or "Mentor", pr.get("avatar_url"), pr.get("department"), pr.get("study_year"), pr.get("bio"), pr.get("status") or "active"),
-                        )
-            conn.close()
-        except Exception as e:
-            print(f"[Warning] Failed to ensure local profile for slot creation: {e}")
+            skillswap_ledger.get_profile_data(user.id)
+        except ValueError:
+            profs = await select("profiles", {"id": f"eq.{user.id}", "select": "*"}, service=True)
+            if profs:
+                _hydrate_local_user_from_supabase(profs[0])
 
     try:
         slot = skillswap_ledger.create_availability_slot(
@@ -863,8 +964,18 @@ async def create_availability_slot_endpoint(body: SlotCreateIn, user: Caller = D
                     "status": slot.get("status", "open"),
                 }, service=True)
             except Exception as se:
-                print(f"[Warning] Failed to sync slot to Supabase: {se}")
+                # Roll back local SQLite slot so mentor isn't misled into thinking it published
+                try:
+                    conn = skillswap_ledger.get_connection()
+                    with conn:
+                        conn.execute("DELETE FROM availability_slots WHERE id = ?", (slot["id"],))
+                    conn.close()
+                except Exception:
+                    pass
+                raise HTTPException(502, f"Failed to publish slot to database: {se}")
         return slot
+    except HTTPException:
+        raise
     except ValueError as ve:
         raise HTTPException(400, str(ve))
     except Exception as e:
@@ -901,6 +1012,44 @@ async def get_mentor_open_slots(mentor_id: str):
     }, service=True)
 
 
+_TEST_EMAIL_PREFIXES = (
+    "mentor_race_",
+    "mentor_resilience_",
+    "mentor_gist_",
+    "mentor_redis_",
+    "learner_",
+    "user_",
+    "test.",
+)
+_TEST_EXACT_EMAILS = {
+    "test@thapar.edu",
+    "mentor_31e54e8b@thapar.edu",
+    "mentor_7ba8b04f@thapar.edu",
+}
+_TEST_EXACT_NAMES = {
+    "Racing Mentor",
+    "Resilience Mentor",
+    "Dr. GiST Index Verifier",
+    "Prof. Concurrency REDIS_ON",
+    "Dr. Concurrency Mentor",
+    "Prof. Distributed Systems",
+    "SSO Test User",
+}
+_SEARCH_STOPWORDS = {
+    "or", "and", "with", "for", "the", "a", "an", "to", "in", "of", "on", "by", "learn", "&",
+}
+
+
+def _is_synthetic_test_mentor(email: Optional[str], full_name: Optional[str]) -> bool:
+    em = (email or "").strip().lower()
+    nm = (full_name or "").strip()
+    if em in _TEST_EXACT_EMAILS or any(em.startswith(p) for p in _TEST_EMAIL_PREFIXES):
+        return True
+    if nm in _TEST_EXACT_NAMES:
+        return True
+    return False
+
+
 @app.get("/search/mentors")
 async def search_mentors_get(
     q: str = Query("", description="Learning goal query"),
@@ -917,16 +1066,15 @@ async def search_mentors_get(
         )
         return {"results": results, "suggest_broader": len(results) == 0}
 
-    # Supabase mode — fast batch lookup of mentors with open slots
+    # Supabase mode — fast batch lookup of real mentors with open future slots
     goal_stripped = q.strip()
     now_iso = datetime.now(timezone.utc).isoformat()
 
-    # Step 1: Fetch upcoming open slots first
     slot_params = {
         "status": "eq.open",
         "start_time": f"gt.{now_iso}",
         "order": "start_time.asc",
-        "limit": "100",
+        "limit": "500",
         "select": "id,mentor_id,start_time,end_time,rate_credits",
     }
     if max_rate is not None:
@@ -936,7 +1084,6 @@ async def search_mentors_get(
     if not slots_raw:
         return {"results": [], "suggest_broader": True}
 
-    # Group earliest slot per mentor
     mentor_slot_map = {}
     for s in slots_raw:
         mid = s.get("mentor_id")
@@ -949,27 +1096,34 @@ async def search_mentors_get(
 
     in_clause = f"({','.join(mentor_ids)})"
 
-    # Step 2: Fetch profiles for these mentors in one batch
     mentors_raw = await select(
         "profiles",
         {
             "id": f"in.{in_clause}",
             "status": "eq.active",
             "mentor_rating_avg": f"gte.{min_rating}",
-            "select": "id,full_name,avatar_url,department,study_year,bio,mentor_rating_avg,mentor_rating_count",
+            "select": "id,campus_email,full_name,avatar_url,department,study_year,bio,mentor_rating_avg,mentor_rating_count",
         },
         service=True,
     )
     if not mentors_raw:
         return {"results": [], "suggest_broader": True}
 
-    # Step 3: Fetch offered skills for these mentors in one batch (best-effort)
+    # Filter out automated pytest / synthetic load-test mentors
+    real_mentors = [
+        m for m in mentors_raw
+        if not _is_synthetic_test_mentor(m.get("campus_email"), m.get("full_name"))
+    ]
+    if not real_mentors:
+        return {"results": [], "suggest_broader": True}
+
+    real_in_clause = f"({','.join(m['id'] for m in real_mentors)})"
     skills_by_user = {}
     try:
         skills_raw = await select(
             "user_skills",
             {
-                "user_id": f"in.{in_clause}",
+                "user_id": f"in.{real_in_clause}",
                 "kind": "eq.offered",
                 "select": "id,user_id,level,description,hourly_rate_credits,skill_id,skills(id,name,category)",
             },
@@ -991,32 +1145,51 @@ async def search_mentors_get(
 
     results = []
     goal_lower = goal_stripped.lower()
-    goal_words = goal_lower.split()
+    raw_words = [w for w in goal_lower.split() if w not in _SEARCH_STOPWORDS]
+    goal_words = raw_words if raw_words else ([goal_lower] if goal_lower else [])
 
-    for m in mentors_raw:
+    for m in real_mentors:
         mid = m["id"]
         next_slot = mentor_slot_map.get(mid)
         slot_rate = (next_slot.get("rate_credits") if next_slot else None) or 1
         skills = skills_by_user.get(mid, [])
 
-        best_score = 0.5
         matched_skill = skills[0]["skill_name"] if skills else None
         effective_rate = skills[0].get("hourly_rate_credits") or slot_rate if skills else slot_rate
+        best_score = 0.5 if not goal_words else 0.0
 
         if goal_words:
+            bio_dept_name = " ".join([
+                m.get("bio") or "",
+                m.get("department") or "",
+                m.get("full_name") or "",
+            ]).lower()
+
             for sk in skills:
                 sname = (sk.get("skill_name") or "").lower()
                 scat = (sk.get("category") or "").lower()
                 sdesc = (sk.get("description") or "").lower()
-                hits = sum(1 for w in goal_words if w in sname or w in scat or w in sdesc)
-                bio_hits = sum(1 for w in goal_words if w in (m.get("bio") or "").lower())
-                score = (hits * 0.6 + bio_hits * 0.2) / max(len(goal_words), 1)
-                if sname and goal_lower in sname:
+                skill_text = f"{sname} {scat} {sdesc}"
+                hits = sum(1 for w in goal_words if w in skill_text)
+                meta_hits = sum(1 for w in goal_words if w in bio_dept_name)
+                if hits == 0 and meta_hits == 0:
+                    continue
+                score = min(1.0, 0.55 + 0.35 * (hits / len(goal_words)) + 0.1 * (meta_hits / len(goal_words)))
+                if sname and (goal_lower in sname or any(w in sname for w in goal_words)):
                     score = max(score, 0.9)
                 if score > best_score:
                     best_score = score
                     matched_skill = sk["skill_name"]
                     effective_rate = sk.get("hourly_rate_credits") or slot_rate
+
+            if best_score == 0.0:
+                meta_hits = sum(1 for w in goal_words if w in bio_dept_name)
+                if meta_hits > 0:
+                    best_score = round(0.5 + 0.3 * (meta_hits / len(goal_words)), 3)
+
+            # Skip non-matching mentors when user entered a specific query
+            if best_score == 0.0:
+                continue
 
         results.append({
             "mentor_id": m["id"],

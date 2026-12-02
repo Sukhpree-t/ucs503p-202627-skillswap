@@ -529,6 +529,13 @@ async def _upsert_user_across_stores(
     return user_data
 
 
+def _is_allowed_edu_email(email: str) -> bool:
+    """Allow only academic .edu email domains (e.g. student@thapar.edu or *.edu.in)."""
+    import re
+    em = (email or "").strip().lower()
+    return bool(re.match(r"^[^@\s]+@[^@\s]+\.edu(\.[a-z]{2})?$", em))
+
+
 @app.post("/auth/campus-sso")
 async def campus_sso_login(
     body: CampusLoginIn,
@@ -550,6 +557,8 @@ async def campus_sso_login(
     email = body.email.strip().lower()
     if "@" not in email:
         raise HTTPException(400, "Please provide a valid campus email address (e.g., student@campus.edu).")
+    if not _is_allowed_edu_email(email):
+        raise HTTPException(403, "Only .edu campus email addresses are allowed.")
 
     full_name = body.full_name or email.split("@")[0].replace(".", " ").title()
 
@@ -696,6 +705,9 @@ async def google_login_callback(
 
     if not google_email:
         return _RR(f"{target_origin}/login?error=no_email")
+
+    if not _is_allowed_edu_email(google_email):
+        return _RR(f"{target_origin}/login?error=edu_only")
 
     try:
         user_data = await _upsert_user_across_stores(

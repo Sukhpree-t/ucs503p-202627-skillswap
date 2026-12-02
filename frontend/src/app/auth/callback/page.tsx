@@ -30,6 +30,7 @@ export default function AuthCallbackPage() {
 
     if (err) {
       const messages: Record<string, string> = {
+        edu_only: "Only .edu campus email addresses are allowed. Please sign in with your university .edu Google account.",
         invalid_state: "Security check failed. Please try again.",
         token_exchange: "Could not complete Google sign-in. Please try again.",
         userinfo: "Could not fetch your Google profile. Please try again.",

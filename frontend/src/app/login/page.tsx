@@ -33,6 +33,24 @@ export default function LoginPage() {
         }
       })
       .catch(() => {});
+
+    const params = new URLSearchParams(window.location.search);
+    const err = params.get("error");
+    if (err) {
+      const errorMessages: Record<string, string> = {
+        edu_only: "Only .edu campus email addresses are allowed. Please sign in with your university .edu Google account.",
+        invalid_state: "Security check failed. Please try signing in again.",
+        token_exchange: "Could not complete Google sign-in. Please try again.",
+        userinfo: "Could not fetch your Google profile. Please try again.",
+        no_email: "Your Google account has no verified email address.",
+        suspended: "Your account has been suspended. Contact your campus administrator.",
+        server: "A server error occurred while signing in. Please try again.",
+        access_denied: "Google sign-in was cancelled or denied.",
+        missing_code: "Google sign-in did not return an authorization code. Please try again.",
+      };
+      setError(errorMessages[err] || `Sign-in failed (${err}). Please try again.`);
+      setErrorType(err === "suspended" ? "suspended" : "general");
+    }
   }, []);
 
   const handleLogin = async (e: React.FormEvent) => {
@@ -40,8 +58,14 @@ export default function LoginPage() {
     setError(null);
     setErrorType(null);
 
-    if (!email.trim() || !email.includes("@")) {
-      setError("Please enter a valid campus email address (e.g. yourname@campus.edu).");
+    const trimmedEmail = email.trim().toLowerCase();
+    if (!trimmedEmail || !trimmedEmail.includes("@")) {
+      setError("Please enter a valid campus email address (e.g. yourname@thapar.edu).");
+      setErrorType("general");
+      return;
+    }
+    if (!/^[^@\s]+@[^@\s]+\.edu(\.[a-z]{2})?$/.test(trimmedEmail)) {
+      setError("Only .edu campus email addresses are allowed (e.g. student@thapar.edu).");
       setErrorType("general");
       return;
     }
@@ -252,6 +276,9 @@ export default function LoginPage() {
               </svg>
               Sign in with Google
             </a>
+            <p className="mt-2 text-center text-[11px] text-slate-500">
+              Restricted to verified <span className="font-semibold text-slate-700">.edu</span> campus email accounts
+            </p>
           </div>
 
           {/* Quick Demo Personas */}

@@ -162,6 +162,7 @@ export default function SessionRoomPage() {
       setShowSignOffModal(false);
       await loadSession();
     } catch (err: unknown) {
+      await loadSession();
       alert(err instanceof Error ? err.message : "Sign-off failed.");
     } finally {
       setSettling(false);
@@ -238,7 +239,12 @@ export default function SessionRoomPage() {
   }
 
   const isMentor = session.is_mentor;
-  const isSettled = session.status === "settled" || settleStatus?.status === "settled";
+  const isSettled =
+    session.status === "completed" ||
+    session.status === "settled" ||
+    session.escrow_status === "released" ||
+    (session.learner_signed_off && session.mentor_signed_off) ||
+    settleStatus?.status === "settled";
   const userSignedOff = isMentor ? session.mentor_signed_off : session.learner_signed_off;
   const counterpartRole = isMentor ? "Learner" : "Mentor";
   const counterpartName = isMentor ? session.learner?.full_name : session.mentor?.full_name;

@@ -17,11 +17,25 @@ import redis
 logger = logging.getLogger("skillswap_rpc")
 
 # Configuration
+# Load .env if present
+_env_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+if os.path.exists(_env_file):
+    try:
+        with open(_env_file, "r", encoding="utf-8") as _f:
+            for _line in _f:
+                _line = _line.strip()
+                if _line and not _line.startswith("#") and "=" in _line:
+                    _k, _v = _line.split("=", 1)
+                    os.environ.setdefault(_k.strip(), _v.strip())
+    except Exception:
+        pass
+
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "https://fuaxsnqlwbcdkzgmredt.supabase.co")
 SUPABASE_KEY = os.environ.get(
     "SUPABASE_ANON_KEY",
     "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImZ1YXhzbnFsd2JjZGt6Z21yZWR0Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTUyNDg5MTUsImV4cCI6MjExMDgyNDkxNX0.NkaPQGZOCA_QMNs2seqw1yTUsmfxLEbephC631EXCvY"
 )
+SUPABASE_SERVICE_KEY = os.environ.get("SUPABASE_SERVICE_KEY", SUPABASE_KEY)
 REDIS_HOST = os.environ.get("REDIS_HOST", "127.0.0.1")
 REDIS_PORT = int(os.environ.get("REDIS_PORT", "6379"))
 
@@ -100,15 +114,17 @@ class SlotDistributedLock:
         self.release()
 
 
-def call_postgres_rpc(function_name: str, payload: Dict[str, Any]) -> Any:
+def call_postgres_rpc(function_name: str, payload: Dict[str, Any], token: Optional[str] = None) -> Any:
     """
     Calls a PostgreSQL RPC function via Supabase PostgREST endpoint.
     Translates PostgreSQL errors into typed Python exceptions.
+    Defaults to SUPABASE_SERVICE_KEY so server backend can execute restricted RPCs.
     """
     url = f"{SUPABASE_URL}/rest/v1/rpc/{function_name}"
+    auth_key = token if token is not None else SUPABASE_SERVICE_KEY
     headers = {
-        "apikey": SUPABASE_KEY,
-        "Authorization": f"Bearer {SUPABASE_KEY}",
+        "apikey": auth_key,
+        "Authorization": f"Bearer {auth_key}",
         "Content-Type": "application/json",
         "Prefer": "return=representation"
     }
@@ -174,11 +190,104 @@ def book_slot_pure_pg(slot_id: str, learner_id: str, objectives: Optional[str] =
     return str(booking_id)
 
 
-def audit_ledger_rpc() -> Dict[str, Any]:
+def audit_ledger_rpc(p_auto: bool = False) -> Dict[str, Any]:
     """
     Verifies zero-sum double-entry ledger health across real PostgreSQL.
     """
-    return call_postgres_rpc("audit_ledger", {"p_auto": False})
+    return call_postgres_rpc("audit_ledger", {"p_auto": p_auto})
+
+
+def join_session_rpc(
+    booking_id: str,
+    user_id: str,
+    room_name: str,
+    video_domain: str,
+    expires_at_iso: str,
+    jti: str,
+    video_provider: str = "daily"
+) -> Dict[str, Any]:
+    """
+    Calls public.join_session atomic RPC.
+    Re-validates participant, time window (-10m/+15m), and escrow status in 1 Postgres transaction.
+    Inserts session_rooms, session_tokens, and session_events('joined').
+    """
+    return call_postgres_rpc("join_session", {
+        "p_booking_id": str(booking_id),
+        "p_user_id": str(user_id),
+        "p_room_name": str(room_name),
+        "p_video_domain": str(video_domain),
+        "p_video_provider": str(video_provider),
+        "p_expires_at": str(expires_at_iso),
+        "p_jti": str(jti)
+    })
+
+
+def sign_off_booking_rpc(booking_id: str, user_id: Optional[str] = None) -> str:
+    """
+    Calls public.sign_off_booking RPC.
+    Rejects sign-off if called before scheduled_start.
+    Returns 'waiting_for_other_party' or 'settled'.
+    """
+    payload = {"p_booking_id": str(booking_id)}
+    if user_id:
+        payload["p_user_id"] = str(user_id)
+    return str(call_postgres_rpc("sign_off_booking", payload))
+
+
+def refund_booking_rpc(booking_id: str, strike_mentor: bool = False) -> None:
+    """
+    Calls public.refund_booking RPC.
+    Releases escrow hold back to learner account and cancels availability slot.
+    """
+    call_postgres_rpc("refund_booking", {
+        "p_booking_id": str(booking_id),
+        "p_strike_mentor": strike_mentor
+    })
+
+
+def alert_all_admins_rpc(title: str, body: str, data: Optional[Dict[str, Any]] = None) -> int:
+    """
+    Dispatches in-app notification alerts to all users with admin privileges.
+    """
+    url = f"{SUPABASE_URL}/rest/v1/profiles?role=eq.admin&select=id"
+    headers = {
+        "apikey": SUPABASE_KEY,
+        "Authorization": f"Bearer {SUPABASE_KEY}",
+        "Content-Type": "application/json"
+    }
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            admins = json.loads(resp.read().decode("utf-8"))
+    except Exception as e:
+        logger.warning("Failed to fetch admin users for alerting: %s", e)
+        admins = []
+
+    count = 0
+    notif_url = f"{SUPABASE_URL}/rest/v1/notifications"
+    for admin in admins:
+        admin_id = admin.get("id")
+        if not admin_id:
+            continue
+        payload = {
+            "user_id": admin_id,
+            "type": "admin_alert",
+            "title": title,
+            "body": body,
+            "data": data or {}
+        }
+        notif_req = urllib.request.Request(
+            notif_url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers=headers,
+            method="POST"
+        )
+        try:
+            with urllib.request.urlopen(notif_req, timeout=10):
+                count += 1
+        except Exception as e:
+            logger.warning("Failed to send alert to admin %s: %s", admin_id, e)
+    return count
 
 
 def post_transfer_rpc(

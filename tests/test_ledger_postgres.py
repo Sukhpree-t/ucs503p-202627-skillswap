@@ -14,6 +14,7 @@ import skillswap_rpc
 from skillswap_rpc import (
     SUPABASE_URL,
     SUPABASE_KEY,
+    SUPABASE_SERVICE_KEY,
     post_transfer_rpc,
     audit_ledger_rpc,
     book_slot_rpc,
@@ -22,8 +23,8 @@ from skillswap_rpc import (
 )
 
 headers = {
-    "apikey": SUPABASE_KEY,
-    "Authorization": f"Bearer {SUPABASE_KEY}",
+    "apikey": SUPABASE_SERVICE_KEY,
+    "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}",
     "Content-Type": "application/json",
     "Prefer": "return=representation"
 }

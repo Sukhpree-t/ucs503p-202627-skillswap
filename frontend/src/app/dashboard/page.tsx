@@ -11,12 +11,24 @@ import {
   ShieldCheck,
   Sparkles,
   GraduationCap,
+  Calendar,
+  Video,
+  Star,
+  History,
+  Clock,
+  User,
+  CheckCircle2,
+  Laptop,
 } from "lucide-react";
-import { fetchProfile, UserProfile } from "@/lib/api";
+import ToolsLauncher from "@/components/ToolsLauncher";
+import { fetchProfile, UserProfile, fetchUserSessions, UserSessionItem } from "@/lib/api";
 
 export default function DashboardPage() {
   const router = useRouter();
   const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [sessions, setSessions] = useState<UserSessionItem[]>([]);
+  const [sessionsLoading, setSessionsLoading] = useState(true);
+  const [sessionTab, setSessionTab] = useState<"all" | "upcoming" | "past">("all");
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
@@ -28,6 +40,15 @@ export default function DashboardPage() {
       .catch(() => {
         // If not logged in, redirect to /login
         router.push("/login");
+      });
+
+    fetchUserSessions()
+      .then((data) => {
+        setSessions(data);
+        setSessionsLoading(false);
+      })
+      .catch(() => {
+        setSessionsLoading(false);
       });
   }, [router]);
 
@@ -48,6 +69,16 @@ export default function DashboardPage() {
 
   const offeredCount = profile?.offered_skills?.length || 0;
   const desiredCount = profile?.desired_skills?.length || 0;
+
+  const filteredSessions = sessions.filter((s) => {
+    if (sessionTab === "upcoming") {
+      return s.status === "confirmed" && s.window_status !== "ended";
+    }
+    if (sessionTab === "past") {
+      return s.status === "completed" || s.window_status === "ended" || s.status === "refunded" || s.status === "cancelled";
+    }
+    return true;
+  });
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 sm:py-10 space-y-8">
@@ -129,7 +160,7 @@ export default function DashboardPage() {
           </div>
           <div className="mt-4 flex items-baseline gap-2">
             <span className="text-3xl font-extrabold text-slate-900 tabular-nums">
-              0.00
+              {(profile?.escrow_balance ?? 0).toFixed(2)}
             </span>
             <span className="text-sm font-semibold text-slate-500">credits</span>
           </div>
@@ -287,6 +318,237 @@ export default function DashboardPage() {
           </div>
         </div>
       </div>
+
+      {/* Session History & Attendance Section */}
+      <section id="history" className="bg-white rounded-3xl border border-slate-200/80 p-6 sm:p-8 shadow-sm space-y-6">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-slate-100">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <History className="w-5 h-5 text-indigo-600" />
+              <h2 className="text-xl font-extrabold text-slate-900 tracking-tight">
+                Mentoring & Learning Session History
+              </h2>
+            </div>
+            <p className="text-xs text-slate-500">
+              Track past sessions you attended or mentored, view Google Meet links, and manage peer ratings.
+            </p>
+          </div>
+
+          {/* Filter Tabs */}
+          <div className="flex items-center p-1 bg-slate-100 rounded-xl self-start sm:self-auto text-xs font-semibold">
+            <button
+              onClick={() => setSessionTab("all")}
+              className={`px-3 py-1.5 rounded-lg transition cursor-pointer ${
+                sessionTab === "all"
+                  ? "bg-white text-indigo-700 shadow-xs"
+                  : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              All ({sessions.length})
+            </button>
+            <button
+              onClick={() => setSessionTab("upcoming")}
+              className={`px-3 py-1.5 rounded-lg transition cursor-pointer ${
+                sessionTab === "upcoming"
+                  ? "bg-white text-indigo-700 shadow-xs"
+                  : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              Upcoming ({sessions.filter((s) => s.status === "confirmed" && s.window_status !== "ended").length})
+            </button>
+            <button
+              onClick={() => setSessionTab("past")}
+              className={`px-3 py-1.5 rounded-lg transition cursor-pointer ${
+                sessionTab === "past"
+                  ? "bg-white text-indigo-700 shadow-xs"
+                  : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              Past Attendance ({sessions.filter((s) => s.status === "completed" || s.window_status === "ended" || s.status === "refunded" || s.status === "cancelled").length})
+            </button>
+          </div>
+        </div>
+
+        {/* Sessions Content */}
+        {sessionsLoading ? (
+          <div className="py-12 flex flex-col items-center justify-center space-y-3">
+            <div className="w-8 h-8 border-2 border-indigo-600 border-t-transparent rounded-full animate-spin"></div>
+            <p className="text-xs text-slate-400">Loading session history...</p>
+          </div>
+        ) : filteredSessions.length === 0 ? (
+          <div className="text-center py-12 px-4 rounded-2xl bg-slate-50 border border-dashed border-slate-200 space-y-3">
+            <Calendar className="w-10 h-10 text-slate-300 mx-auto" />
+            <h3 className="text-sm font-bold text-slate-700">No sessions found in this view</h3>
+            <p className="text-xs text-slate-500 max-w-sm mx-auto">
+              {sessionTab === "upcoming"
+                ? "You have no upcoming sessions scheduled. Search campus mentors to book a time slot!"
+                : "No past attendance history recorded yet."}
+            </p>
+            <Link
+              href="/search"
+              className="inline-flex items-center gap-1.5 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-xs rounded-xl shadow-xs transition"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>Find Mentors & Book</span>
+            </Link>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {filteredSessions.map((s) => {
+              const isCompleted = s.status === "completed";
+              const isActive = s.window_status === "active";
+              const isUpcoming = s.status === "confirmed" && s.window_status === "upcoming";
+
+              return (
+                <div
+                  key={s.id}
+                  className="p-5 rounded-2xl border border-slate-200/80 bg-white hover:border-indigo-200 hover:shadow-md transition-all flex flex-col justify-between space-y-4"
+                >
+                  <div className="space-y-3">
+                    {/* Top row: Role & Status badges */}
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        {s.is_mentor ? (
+                          <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200/80">
+                            You: Mentor
+                          </span>
+                        ) : (
+                          <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200/80">
+                            You: Learner
+                          </span>
+                        )}
+                        <span className="text-xs text-slate-400 font-medium">
+                          {s.cost_credits} cr
+                        </span>
+                      </div>
+
+                      {/* Status Tag */}
+                      {isCompleted ? (
+                        <span className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-700 bg-emerald-50 px-2.5 py-0.5 rounded-full border border-emerald-200">
+                          <CheckCircle2 className="w-3 h-3 text-emerald-600" />
+                          <span>Completed</span>
+                        </span>
+                      ) : isActive ? (
+                        <span className="inline-flex items-center gap-1 text-[11px] font-bold text-rose-700 bg-rose-50 px-2.5 py-0.5 rounded-full border border-rose-200 animate-pulse">
+                          <Video className="w-3 h-3 text-rose-600" />
+                          <span>Live Now</span>
+                        </span>
+                      ) : isUpcoming ? (
+                        <span className="inline-flex items-center gap-1 text-[11px] font-bold text-blue-700 bg-blue-50 px-2.5 py-0.5 rounded-full border border-blue-200">
+                          <Clock className="w-3 h-3 text-blue-600" />
+                          <span>Confirmed</span>
+                        </span>
+                      ) : (
+                        <span className="text-[11px] font-semibold text-slate-500 bg-slate-100 px-2 py-0.5 rounded-full capitalize">
+                          {s.status}
+                        </span>
+                      )}
+                    </div>
+
+                    {/* Objectives */}
+                    <h3 className="font-bold text-slate-900 text-sm line-clamp-1">
+                      {s.objectives || "Peer Mentoring Session"}
+                    </h3>
+
+                    {/* Partner details */}
+                    <div className="flex items-center gap-2.5 py-1 text-xs text-slate-600">
+                      <div className="w-7 h-7 rounded-full bg-slate-100 border border-slate-200 flex items-center justify-center text-slate-600 font-bold overflow-hidden shrink-0">
+                        {s.partner?.avatar_url ? (
+                          // eslint-disable-next-line @next/next/no-img-element
+                          <img src={s.partner.avatar_url} alt="" className="w-full h-full object-cover" />
+                        ) : (
+                          <User className="w-3.5 h-3.5" />
+                        )}
+                      </div>
+                      <div className="min-w-0">
+                        <span className="font-semibold text-slate-800 block truncate">
+                          {s.partner?.full_name || "Peer Student"}
+                        </span>
+                        <span className="text-[11px] text-slate-400 block truncate">
+                          {s.is_mentor ? "Learner" : "Mentor"} · {s.partner?.campus_email}
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* Scheduled Time */}
+                    <div className="flex items-center gap-1.5 text-xs text-slate-500 bg-slate-50 p-2.5 rounded-xl border border-slate-100">
+                      <Calendar className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+                      <span>
+                        {new Date(s.scheduled_start).toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" })} · {new Date(s.scheduled_start).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+                      </span>
+                    </div>
+
+                    {/* Review Ratings display */}
+                    {s.my_review ? (
+                      <div className="flex items-center gap-1.5 text-xs bg-amber-50/70 text-amber-900 p-2 rounded-xl border border-amber-200/60">
+                        <Star className="w-3.5 h-3.5 text-amber-500 fill-amber-400 shrink-0" />
+                        <span className="font-semibold">Your Review: {s.my_review.rating}/5 stars</span>
+                        {s.my_review.comment && (
+                          <span className="text-slate-500 text-[11px] truncate italic ml-1">
+                            &ldquo;{s.my_review.comment}&rdquo;
+                          </span>
+                        )}
+                      </div>
+                    ) : (isCompleted || isActive) ? (
+                      <div className="flex items-center gap-1 text-xs text-indigo-600 font-medium">
+                        <Star className="w-3.5 h-3.5 text-indigo-500" />
+                        <span>Ready for your rating & review</span>
+                      </div>
+                    ) : null}
+                  </div>
+
+                  {/* Action Link */}
+                  <div className="pt-2 border-t border-slate-100 flex items-center justify-between">
+                    <Link
+                      href={`/sessions/${s.id}`}
+                      className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 bg-slate-900 hover:bg-indigo-600 text-white font-bold text-xs rounded-xl shadow-xs transition"
+                    >
+                      {isActive ? (
+                        <>
+                          <Video className="w-3.5 h-3.5 text-rose-300" />
+                          <span>Join Google Meet</span>
+                        </>
+                      ) : isCompleted ? (
+                        <>
+                          <Star className="w-3.5 h-3.5 text-amber-300" />
+                          <span>View Summary & Ratings</span>
+                        </>
+                      ) : (
+                        <>
+                          <Calendar className="w-3.5 h-3.5" />
+                          <span>Open Session Room</span>
+                        </>
+                      )}
+                      <ArrowRight className="w-3.5 h-3.5 ml-1" />
+                    </Link>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* US-25: Collaboration Tools Launcher */}
+      <section id="collab-tools" className="space-y-4 pt-6 border-t border-slate-200/80 scroll-mt-24">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div>
+            <div className="flex items-center gap-2">
+              <div className="p-1.5 rounded-lg bg-indigo-50 text-indigo-600">
+                <Laptop className="w-5 h-5" />
+              </div>
+              <h2 className="text-xl font-bold text-slate-900 tracking-tight">Collaboration Tools</h2>
+            </div>
+            <p className="text-xs text-slate-500 mt-1">
+              Launch shared notebooks, code sandboxes, whiteboards, diagrams, and docs for your peer mentoring sessions.
+            </p>
+          </div>
+        </div>
+
+        <div className="bg-slate-950 p-5 rounded-3xl border border-slate-800 shadow-xl">
+          <ToolsLauncher variant="grid" />
+        </div>
+      </section>
     </div>
   );
 }

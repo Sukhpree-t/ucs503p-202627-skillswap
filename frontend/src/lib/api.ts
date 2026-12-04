@@ -3,7 +3,10 @@
  * Talks to Python FastAPI backend at http://localhost:8000
  */
 
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8001";
+export const API_BASE =
+  typeof window !== "undefined" && window.location.protocol === "https:" && (!process.env.NEXT_PUBLIC_API_URL || process.env.NEXT_PUBLIC_API_URL.startsWith("http://"))
+    ? "/backend-api"
+    : (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8001");
 
 export interface UserProfile {
   id: string;
@@ -20,6 +23,7 @@ export interface UserProfile {
   learner_rating_avg: number;
   learner_rating_count: number;
   balance: number;
+  escrow_balance?: number;
   offered_skills?: UserSkill[];
   desired_skills?: UserSkill[];
 }
@@ -337,3 +341,160 @@ export async function fetchNotifications(): Promise<NotificationItem[]> {
   return apiRequest<NotificationItem[]>("/api/v1/notifications");
 }
 
+export interface JoinSessionResponse {
+  room_name: string;
+  url: string;
+  token: string;
+  jti: string;
+  expires_at: string;
+  is_owner: boolean;
+}
+
+export interface SignOffResponse {
+  result: string;
+  status: string;
+  audit_passed?: boolean;
+  warning?: string;
+  discrepancy?: unknown;
+}
+
+export async function joinVideoSession(bookingId: string): Promise<JoinSessionResponse> {
+  return apiRequest<JoinSessionResponse>(`/api/v1/sessions/${bookingId}/join`, {
+    method: "POST",
+  });
+}
+
+export async function sendSessionHeartbeat(bookingId: string): Promise<{ ok: boolean }> {
+  return apiRequest<{ ok: boolean }>(`/api/v1/sessions/${bookingId}/heartbeat`, {
+    method: "POST",
+  });
+}
+
+export async function signOffBooking(bookingId: string): Promise<SignOffResponse> {
+  return apiRequest<SignOffResponse>(`/api/v1/bookings/${bookingId}/sign-off`, {
+    method: "POST",
+  });
+}
+
+export interface SessionDetailsResponse {
+  id: string;
+  slot_id: string;
+  learner_id: string;
+  mentor_id: string;
+  scheduled_start: string;
+  scheduled_end: string;
+  status: string;
+  escrow_status: string;
+  cost_credits: number;
+  objectives?: string;
+  meeting_url?: string | null;
+  meeting_provider?: string;
+  calendar_event_id?: string | null;
+  learner_signed_off: boolean;
+  mentor_signed_off: boolean;
+  settled_at?: string | null;
+  is_mentor: boolean;
+  window_open: boolean;
+  window_status: "upcoming" | "active" | "ended";
+  mentor?: { id: string; full_name: string; campus_email: string; avatar_url?: string };
+  learner?: { id: string; full_name: string; campus_email: string; avatar_url?: string };
+  partner?: { id: string; full_name: string; campus_email: string; avatar_url?: string };
+  my_review?: SessionReview;
+  partner_review?: SessionReview;
+}
+
+export interface SessionReview {
+  id: string;
+  booking_id: string;
+  reviewer_id: string;
+  reviewee_id: string;
+  reviewer_role: "learner" | "mentor";
+  rating: number;
+  punctuality?: number;
+  comment?: string;
+  created_at: string;
+}
+
+export interface UserSessionItem {
+  id: string;
+  slot_id: string;
+  learner_id: string;
+  mentor_id: string;
+  skill_id?: string;
+  objectives?: string;
+  cost_credits: number;
+  scheduled_start: string;
+  scheduled_end: string;
+  status: "confirmed" | "completed" | "cancelled" | "refunded" | "disputed" | "in_progress";
+  escrow_status: "held" | "released" | "refunded" | "disputed";
+  meeting_url?: string;
+  meeting_provider?: string;
+  calendar_event_id?: string;
+  is_mentor: boolean;
+  partner?: {
+    id: string;
+    full_name: string;
+    campus_email: string;
+    avatar_url?: string;
+    department?: string;
+  };
+  window_open: boolean;
+  window_status: "upcoming" | "active" | "ended";
+  my_review?: SessionReview;
+  partner_review?: SessionReview;
+}
+
+export async function fetchUserSessions(): Promise<UserSessionItem[]> {
+  return apiRequest<UserSessionItem[]>("/api/v1/sessions");
+}
+
+export async function submitSessionReview(
+  bookingId: string,
+  review: { rating: number; punctuality?: number; comment?: string }
+): Promise<{ status: string; review: SessionReview }> {
+  return apiRequest<{ status: string; review: SessionReview }>(`/api/v1/sessions/${bookingId}/review`, {
+    method: "POST",
+    body: JSON.stringify(review),
+  });
+}
+
+export async function fetchSessionDetails(bookingId: string): Promise<SessionDetailsResponse> {
+  return apiRequest<SessionDetailsResponse>(`/api/v1/sessions/${bookingId}`);
+}
+
+export async function setManualMeetLink(
+  bookingId: string,
+  meetingUrl: string
+): Promise<{ status: string; meeting_url: string }> {
+  return apiRequest<{ status: string; meeting_url: string }>(`/api/v1/sessions/${bookingId}/manual-link`, {
+    method: "POST",
+    body: JSON.stringify({ meeting_url: meetingUrl }),
+  });
+}
+
+// US-24: Collaboration resources
+export interface SessionResource {
+  id: string;
+  booking_id: string;
+  added_by: string;
+  tool: string;
+  title: string;
+  url: string;
+  created_at: string;
+  added_by_profile?: { id: string; full_name: string };
+}
+
+export async function fetchSessionResources(bookingId: string): Promise<SessionResource[]> {
+  return apiRequest<SessionResource[]>(`/api/v1/sessions/${bookingId}/resources`);
+}
+
+export async function addSessionResource(
+  bookingId: string,
+  url: string,
+  title: string
+): Promise<SessionResource> {
+  return apiRequest<SessionResource>(`/api/v1/sessions/${bookingId}/resources`, {
+    method: "POST",
+    body: JSON.stringify({ url, title }),
+  });
+}

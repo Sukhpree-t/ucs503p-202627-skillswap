@@ -109,13 +109,15 @@ export default function MentorProfilePage() {
             }
           : null
       );
-      // Update local user credits
+      // Update local user credits & escrow
       if (currentUser) {
         setCurrentUser({
           ...currentUser,
           balance: currentUser.balance - bookingSlot.rate_credits,
+          escrow_balance: (currentUser.escrow_balance ?? 0) + bookingSlot.rate_credits,
         });
       }
+      window.dispatchEvent(new Event("skillswap-auth-refresh"));
       setBookingSlot(null);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Failed to book session.";
@@ -196,7 +198,7 @@ export default function MentorProfilePage() {
       <div className="bg-white rounded-3xl border border-slate-200 shadow-sm p-6 sm:p-8 flex flex-col md:flex-row md:items-center justify-between gap-6">
         <div className="flex flex-col sm:flex-row sm:items-center gap-5">
           <div className="w-20 h-20 rounded-2xl bg-gradient-to-tr from-indigo-600 to-purple-600 text-white font-black text-2xl flex items-center justify-center shadow-lg shadow-indigo-200 shrink-0">
-            {mentor.full_name
+            {(mentor.full_name || "Peer Mentor")
               .split(" ")
               .map((n) => n[0])
               .slice(0, 2)
@@ -206,7 +208,7 @@ export default function MentorProfilePage() {
           <div className="space-y-1.5">
             <div className="flex flex-wrap items-center gap-2">
               <h1 className="text-2xl sm:text-3xl font-extrabold text-slate-900">
-                {mentor.full_name}
+                {mentor.full_name || "Peer Mentor"}
               </h1>
               <span className="px-2.5 py-0.5 rounded-full bg-indigo-50 text-indigo-700 text-xs font-bold border border-indigo-100">
                 Peer Mentor
@@ -215,7 +217,7 @@ export default function MentorProfilePage() {
 
             <p className="text-sm text-slate-600 flex items-center gap-2">
               <GraduationCap className="w-4 h-4 text-slate-400" />
-              <span>{mentor.department}</span>
+              <span>{mentor.department || "Campus Mentor"}</span>
               {mentor.study_year && <span>· Year {mentor.study_year}</span>}
             </p>
 

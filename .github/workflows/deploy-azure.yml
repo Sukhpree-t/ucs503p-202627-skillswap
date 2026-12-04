@@ -1,0 +1,53 @@
+name: Deploy Backend to Azure
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["main"]
+    paths:
+      - "skillswap_backend.py"
+      - "skillswap_ledger.py"
+      - "skillswap_rpc.py"
+      - "skillswap_daily.py"
+      - "skillswap_google.py"
+      - "Dockerfile"
+      - "requirements.txt"
+      - ".github/workflows/deploy-azure.yml"
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  build-and-deploy:
+    name: Build Docker & Deploy to Azure Container Apps
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Log in to Azure
+        uses: azure/login@v2
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      - name: Log in to Azure Container Registry
+        run: |
+          az acr login --name ${{ secrets.ACR_NAME }}
+
+      - name: Build and Push Docker Image
+        run: |
+          IMAGE_TAG=${{ secrets.ACR_NAME }}.azurecr.io/skillswap-backend:${{ github.sha }}
+          IMAGE_LATEST=${{ secrets.ACR_NAME }}.azurecr.io/skillswap-backend:latest
+          docker build -t $IMAGE_TAG -t $IMAGE_LATEST .
+          docker push $IMAGE_TAG
+          docker push $IMAGE_LATEST
+
+      - name: Deploy to Azure Container Apps
+        uses: azure/container-apps-deploy-action@v1
+        with:
+          acrName: ${{ secrets.ACR_NAME }}
+          containerAppName: ${{ secrets.CONTAINER_APP_NAME || 'skillswap-backend' }}
+          resourceGroup: ${{ secrets.AZURE_RESOURCE_GROUP || 'skillswap-rg' }}
+          imageToDeploy: ${{ secrets.ACR_NAME }}.azurecr.io/skillswap-backend:${{ github.sha }}
+          targetPort: 8000

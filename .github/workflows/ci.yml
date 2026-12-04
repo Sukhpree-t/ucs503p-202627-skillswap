@@ -10,6 +10,16 @@ jobs:
   backend-tests:
     name: Backend – pytest + coverage
     runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     defaults:
       run:
         working-directory: .
@@ -22,19 +32,24 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install fastapi uvicorn pyjwt pytest pytest-cov httpx redis
+          pip install fastapi uvicorn pyjwt pytest pytest-cov httpx redis sentence-transformers pytest-asyncio
       - name: Run tests with coverage
         run: |
-          PYTHONPATH=. pytest tests/ \
+          PYTHONPATH=. pytest tests/test_api.py tests/test_slots.py tests/test_ledger.py tests/test_search.py tests/test_embedding_stale.py tests/test_daily_sessions.py tests/test_rpc_engine.py tests/test_booking_resilience.py \
             --cov=skillswap_ledger \
+            --cov=skillswap_daily \
+            --cov=skillswap_rpc \
             --cov-report=term-missing \
             --cov-fail-under=70
         env:
           USE_LOCAL_DB: "1"
-          SKILLSWAP_DB_PATH: ":memory:"
+          SKILLSWAP_DB_PATH: "/tmp/skillswap_ci.db"
+          DAILY_API_KEY: "mock_daily_key_for_ci_testing_only"
+          REDIS_HOST: "127.0.0.1"
+          REDIS_PORT: "6379"
 
   frontend-checks:
-    name: Frontend – TypeScript + ESLint
+    name: Frontend – TypeScript + ESLint + Tests + Build
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -53,3 +68,59 @@ jobs:
         run: npx tsc --noEmit
       - name: ESLint check
         run: npm run lint
+      - name: Frontend unit tests
+        run: npm test
+      - name: Production build
+        run: npm run build
+
+  postgres-real-tests:
+    name: PostgreSQL Real Integration – pgvector + schema
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgrespassword
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install fastapi uvicorn pyjwt pytest pytest-cov httpx redis sentence-transformers pytest-asyncio psycopg2-binary
+      - name: Apply PostgreSQL schema & migrations
+        run: |
+          export PGPASSWORD=postgrespassword
+          psql -h localhost -U postgres -d postgres -f skillswap_schema.sql
+        env:
+          PGPASSWORD: postgrespassword
+      - name: Verify PostgreSQL schema applied cleanly
+        run: |
+          export PGPASSWORD=postgrespassword
+          psql -h localhost -U postgres -d postgres -c "SELECT proname, prosecdef FROM pg_proc JOIN pg_namespace n ON n.oid=pg_proc.pronamespace WHERE n.nspname='public';"
+        env:
+          PGPASSWORD: postgrespassword

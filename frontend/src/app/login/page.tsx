@@ -12,7 +12,7 @@ import {
   Ban,
   WifiOff,
 } from "lucide-react";
-import { campusSSOLogin, fetchAppConfig } from "@/lib/api";
+import { campusSSOLogin, fetchAppConfig, API_BASE } from "@/lib/api";
 
 export default function LoginPage() {
   const router = useRouter();
@@ -33,6 +33,24 @@ export default function LoginPage() {
         }
       })
       .catch(() => {});
+
+    const params = new URLSearchParams(window.location.search);
+    const err = params.get("error");
+    if (err) {
+      const errorMessages: Record<string, string> = {
+        edu_only: "Only .edu campus email addresses are allowed. Please sign in with your university .edu Google account.",
+        invalid_state: "Security check failed. Please try signing in again.",
+        token_exchange: "Could not complete Google sign-in. Please try again.",
+        userinfo: "Could not fetch your Google profile. Please try again.",
+        no_email: "Your Google account has no verified email address.",
+        suspended: "Your account has been suspended. Contact your campus administrator.",
+        server: "A server error occurred while signing in. Please try again.",
+        access_denied: "Google sign-in was cancelled or denied.",
+        missing_code: "Google sign-in did not return an authorization code. Please try again.",
+      };
+      setError(errorMessages[err] || `Sign-in failed (${err}). Please try again.`);
+      setErrorType(err === "suspended" ? "suspended" : "general");
+    }
   }, []);
 
   const handleLogin = async (e: React.FormEvent) => {
@@ -40,8 +58,14 @@ export default function LoginPage() {
     setError(null);
     setErrorType(null);
 
-    if (!email.trim() || !email.includes("@")) {
-      setError("Please enter a valid campus email address (e.g. yourname@campus.edu).");
+    const trimmedEmail = email.trim().toLowerCase();
+    if (!trimmedEmail || !trimmedEmail.includes("@")) {
+      setError("Please enter a valid campus email address (e.g. yourname@thapar.edu).");
+      setErrorType("general");
+      return;
+    }
+    if (!/^[^@\s]+@[^@\s]+\.edu(\.[a-z]{2})?$/.test(trimmedEmail)) {
+      setError("Only .edu campus email addresses are allowed (e.g. student@thapar.edu).");
       setErrorType("general");
       return;
     }
@@ -225,6 +249,37 @@ export default function LoginPage() {
               )}
             </button>
           </form>
+
+          {/* ── Google Sign-In ── */}
+          <div className="mt-5">
+            <div className="relative">
+              <div className="absolute inset-0 flex items-center">
+                <div className="w-full border-t border-slate-200" />
+              </div>
+              <div className="relative flex justify-center text-xs">
+                <span className="bg-white px-3 text-slate-500 font-medium">or continue with</span>
+              </div>
+            </div>
+
+            <a
+              href={`${API_BASE}/auth/google/login`}
+              className="mt-4 w-full flex items-center justify-center gap-3 py-3 px-4 border border-slate-300 rounded-xl shadow-sm text-sm font-semibold text-slate-700 bg-white hover:bg-slate-50 hover:border-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-2 transition-all cursor-pointer"
+              aria-label="Sign in with Google"
+            >
+              {/* Official Google G icon */}
+              <svg width="18" height="18" viewBox="0 0 48 48" aria-hidden="true">
+                <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"/>
+                <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"/>
+                <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"/>
+                <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"/>
+                <path fill="none" d="M0 0h48v48H0z"/>
+              </svg>
+              Sign in with Google
+            </a>
+            <p className="mt-2 text-center text-[11px] text-slate-500">
+              Restricted to verified <span className="font-semibold text-slate-700">.edu</span> campus email accounts
+            </p>
+          </div>
 
           {/* Quick Demo Personas */}
           <div className="mt-6 pt-5 border-t border-slate-200">

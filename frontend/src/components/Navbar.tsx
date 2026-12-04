@@ -39,18 +39,24 @@ export default function Navbar() {
   const userMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    const stored = getStoredUser();
-    if (stored) {
-      setUser(stored);
-    }
-    // Refresh user balance & notifications from server
-    fetchAuthMe()
-      .then((u) => setUser(u))
-      .catch(() => {});
+    const refreshUser = () => {
+      const stored = getStoredUser();
+      if (stored) {
+        setUser(stored);
+      }
+      // Refresh user balance, escrow & notifications from server
+      fetchAuthMe()
+        .then((u) => setUser(u))
+        .catch(() => {});
 
-    fetchNotifications()
-      .then((n) => setNotifications(n))
-      .catch(() => {});
+      fetchNotifications()
+        .then((n) => setNotifications(n))
+        .catch(() => {});
+    };
+
+    refreshUser();
+    window.addEventListener("skillswap-auth-refresh", refreshUser);
+    return () => window.removeEventListener("skillswap-auth-refresh", refreshUser);
   }, [pathname]);
 
   // Click outside to close menus
@@ -153,7 +159,7 @@ export default function Navbar() {
                 <span className="text-slate-300">|</span>
                 <div className="flex items-center gap-1 text-amber-700 text-xs font-medium bg-amber-50 px-2 py-0.5 rounded-full border border-amber-200">
                   <Lock className="w-3 h-3 text-amber-600" />
-                  <span>0.00 escrow</span>
+                  <span className="tabular-nums">{(user.escrow_balance ?? 0).toFixed(2)} escrow</span>
                 </div>
               </Link>
 

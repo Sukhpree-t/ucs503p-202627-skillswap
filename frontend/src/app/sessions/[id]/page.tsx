@@ -161,6 +161,7 @@ export default function SessionRoomPage() {
       setSettleStatus(res);
       setShowSignOffModal(false);
       await loadSession();
+      window.dispatchEvent(new Event("skillswap-auth-refresh"));
     } catch (err: unknown) {
       await loadSession();
       alert(err instanceof Error ? err.message : "Sign-off failed.");

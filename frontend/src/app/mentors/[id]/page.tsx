@@ -109,13 +109,15 @@ export default function MentorProfilePage() {
             }
           : null
       );
-      // Update local user credits
+      // Update local user credits & escrow
       if (currentUser) {
         setCurrentUser({
           ...currentUser,
           balance: currentUser.balance - bookingSlot.rate_credits,
+          escrow_balance: (currentUser.escrow_balance ?? 0) + bookingSlot.rate_credits,
         });
       }
+      window.dispatchEvent(new Event("skillswap-auth-refresh"));
       setBookingSlot(null);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Failed to book session.";

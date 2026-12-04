@@ -812,39 +812,123 @@ async def _ensure_supabase_skills_synced(user_id: str, profile_data: dict):
         print(f"[Warning] Failed to sync user_skills to Supabase: {se}")
 
 
+async def _get_live_supabase_wallet(user_id: str, include_history: bool = False) -> dict:
+    """Query live available balance, locked escrow balance, and optional ledger history from Supabase."""
+    accs = await select("accounts", {"owner_id": f"eq.{user_id}", "kind": "eq.user", "select": "id,balance"}, service=True)
+    if accs:
+        acc_id = accs[0]["id"]
+        available = int(accs[0].get("balance") or 0)
+    else:
+        acc_id = user_id
+        available = 3
+
+    held_bookings = await select(
+        "bookings",
+        {
+            "or": f"(learner_id.eq.{user_id},mentor_id.eq.{user_id})",
+            "escrow_status": "eq.held",
+            "select": "id,cost_credits,status",
+        },
+        service=True,
+    ) or []
+    escrow = sum(
+        int(b.get("cost_credits") or 0)
+        for b in held_bookings
+        if b.get("status") in ("confirmed", "in_progress", "disputed")
+    )
+
+    history = []
+    if include_history and accs:
+        rows = await select(
+            "ledger_entries",
+            {
+                "account_id": f"eq.{acc_id}",
+                "select": "transaction_id,direction,amount,created_at,ledger_transactions(id,type,description,created_at)",
+                "order": "created_at.desc",
+                "limit": "50",
+            },
+            service=True,
+        ) or []
+        for r in rows:
+            tx = r.get("ledger_transactions") or {}
+            tx_type = tx.get("type") or "transfer"
+            amt = int(r.get("amount") or 0)
+            direction = r.get("direction") or "credit"
+            history.append({
+                "transaction_id": r.get("transaction_id") or tx.get("id") or "",
+                "type": tx_type,
+                "description": tx.get("description") or tx_type.replace("_", " ").title(),
+                "created_at": tx.get("created_at") or r.get("created_at"),
+                "direction": direction,
+                "amount": amt,
+                "delta": amt if direction == "credit" else -amt,
+            })
+
+    return {
+        "account_id": acc_id,
+        "available_balance": available,
+        "escrow_balance": escrow,
+        "total_balance": available + escrow,
+        "history": history,
+    }
+
+
 @app.get("/profile/me")
 async def get_my_profile(user: Caller = Depends(current_user)):
+    supa_prof_row = None
+    live_wallet = None
+
+    if not USE_LOCAL_DB:
+        try:
+            profs = await select("profiles", {"id": f"eq.{user.id}"}, service=True)
+            if profs:
+                supa_prof_row = profs[0]
+            live_wallet = await _get_live_supabase_wallet(user.id, include_history=False)
+        except Exception as se:
+            print(f"[Warning] Failed to fetch live Supabase profile/wallet for {user.id}: {se}")
+
     try:
-        return skillswap_ledger.get_profile_data(user.id)
+        prof = skillswap_ledger.get_profile_data(user.id)
     except ValueError:
-        if not USE_LOCAL_DB:
+        if not USE_LOCAL_DB and supa_prof_row:
             try:
-                supa_prof = await select("profiles", {"id": f"eq.{user.id}"}, service=True)
-                if supa_prof:
-                    acc = await select("accounts", {"owner_id": f"eq.{user.id}", "kind": "eq.user"}, service=True)
-                    bal = acc[0].get("balance", 3) if acc else 3
-                    _hydrate_local_user_from_supabase(supa_prof[0], balance=bal)
-                    # Hydrate skills from Supabase if any exist
-                    supa_usk = await select(
-                        "user_skills",
-                        {"user_id": f"eq.{user.id}", "select": "kind,level,description,hourly_rate_credits,skills(name)"},
-                        service=True,
-                    )
-                    for row in (supa_usk or []):
-                        sk_name = (row.get("skills") or {}).get("name")
-                        if sk_name:
-                            skillswap_ledger.add_user_skill(
-                                user_id=user.id,
-                                skill_name=sk_name,
-                                kind=row.get("kind") or "offered",
-                                level=row.get("level") or "intermediate",
-                                hourly_rate_credits=row.get("hourly_rate_credits"),
-                                description=row.get("description"),
-                            )
-                    return skillswap_ledger.get_profile_data(user.id)
+                bal = live_wallet["available_balance"] if live_wallet else 3
+                _hydrate_local_user_from_supabase(supa_prof_row, balance=bal)
+                supa_usk = await select(
+                    "user_skills",
+                    {"user_id": f"eq.{user.id}", "select": "kind,level,description,hourly_rate_credits,skills(name)"},
+                    service=True,
+                )
+                for row in (supa_usk or []):
+                    sk_name = (row.get("skills") or {}).get("name")
+                    if sk_name:
+                        skillswap_ledger.add_user_skill(
+                            user_id=user.id,
+                            skill_name=sk_name,
+                            kind=row.get("kind") or "offered",
+                            level=row.get("level") or "intermediate",
+                            hourly_rate_credits=row.get("hourly_rate_credits"),
+                            description=row.get("description"),
+                        )
+                prof = skillswap_ledger.get_profile_data(user.id)
             except Exception as se:
                 print(f"[Warning] Failed to hydrate profile {user.id} from Supabase: {se}")
-        raise HTTPException(404, "Profile not found")
+                raise HTTPException(404, "Profile not found")
+        else:
+            raise HTTPException(404, "Profile not found")
+
+    if not USE_LOCAL_DB:
+        if supa_prof_row:
+            for field in ("mentor_rating_avg", "mentor_rating_count", "learner_rating_avg", "learner_rating_count"):
+                if supa_prof_row.get(field) is not None:
+                    prof[field] = supa_prof_row[field]
+        if live_wallet:
+            prof["balance"] = live_wallet["available_balance"]
+            prof["escrow_balance"] = live_wallet["escrow_balance"]
+    else:
+        prof.setdefault("escrow_balance", 0)
+
+    return prof
 
 
 @app.put("/profile/me")
@@ -928,8 +1012,9 @@ async def remove_skill_from_profile(user_skill_id: str, user: Caller = Depends(c
 @app.get("/wallet/me")
 async def get_my_wallet(user: Caller = Depends(current_user)):
     try:
-        summary = skillswap_ledger.get_wallet_summary(user.id)
-        return summary
+        if not USE_LOCAL_DB:
+            return await _get_live_supabase_wallet(user.id, include_history=True)
+        return skillswap_ledger.get_wallet_summary(user.id)
     except Exception as e:
         raise HTTPException(500, f"Wallet error: {str(e)}")
 
@@ -937,6 +1022,9 @@ async def get_my_wallet(user: Caller = Depends(current_user)):
 @app.get("/wallet/ledger")
 async def get_my_ledger(user: Caller = Depends(current_user)):
     try:
+        if not USE_LOCAL_DB:
+            summary = await _get_live_supabase_wallet(user.id, include_history=True)
+            return summary["history"]
         summary = skillswap_ledger.get_wallet_summary(user.id)
         return summary["history"]
     except Exception as e:

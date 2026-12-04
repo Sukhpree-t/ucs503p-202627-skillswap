@@ -23,6 +23,7 @@ export interface UserProfile {
   learner_rating_avg: number;
   learner_rating_count: number;
   balance: number;
+  escrow_balance?: number;
   offered_skills?: UserSkill[];
   desired_skills?: UserSkill[];
 }

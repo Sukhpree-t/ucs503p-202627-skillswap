@@ -160,7 +160,7 @@ export default function DashboardPage() {
           </div>
           <div className="mt-4 flex items-baseline gap-2">
             <span className="text-3xl font-extrabold text-slate-900 tabular-nums">
-              0.00
+              {(profile?.escrow_balance ?? 0).toFixed(2)}
             </span>
             <span className="text-sm font-semibold text-slate-500">credits</span>
           </div>
